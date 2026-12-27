@@ -1078,7 +1078,18 @@ do
 
     local function learn(accepted, sent)
         -- a reply to a buy sent before the last change says nothing about the new delay
-        if tuner.locked or sent < tuner.changed_at then return end
+        if sent < tuner.changed_at then return end
+        if tuner.locked then
+            tuner.seen = (tuner.seen or 0) + 1
+            if not accepted then tuner.missed = (tuner.missed or 0) + 1 end
+            if (tuner.missed or 0) >= 4 then -- 4 refusals within 20 buys: slow down
+                move(snap(tuner.delay + STEP))
+                tuner.seen, tuner.missed = 0, 0
+            elseif tuner.seen >= 20 then
+                tuner.seen, tuner.missed = 0, 0
+            end
+            return
+        end
         local level = centi(tuner.delay)
         local record = tuner.records[level] or { ok = 0, fail = 0 }
         tuner.records[level] = record
@@ -1115,6 +1126,7 @@ do
             tuner.key, tuner.delay, tuner.changed_at = key, delay_value, 0
             tuner.streak, tuner.probing, tuner.locked = 0, false, false
             tuner.records, tuner.bounces = {}, {}
+            tuner.seen, tuner.missed = 0, 0
         end
         local before = delay_value
         learn(accepted, sent)
@@ -2251,7 +2263,7 @@ diag.section("Auto Farm tab", function()
 
     local targets = section("Targets", 0, 114, 211, 138)
     local options = { coins = true, chests = true, chests_first = true, move = true, split = false,
-        auto_unlock = false, auto_best = false, boss = true }
+        auto_unlock = false, auto_best = false, boss = true, sweep = true, loot = true }
     local refreshers = {}
     local progress_label_hint -- set once the label exists
     local function checkbox(parent, y, label, key)
@@ -2631,6 +2643,8 @@ diag.section("Auto Farm tab", function()
     caption.BackgroundTransparency = 1
     local chest_button = make("TextButton", farm, 6, 290, 199, 24, "Chest: any")
     outline(chest_button)
+    checkbox(farm, 320, "Visit every target", "sweep")
+    checkbox(farm, 342, "Collect lootbags and orbs", "loot")
     local function set_chest(name)
         if type(name) ~= "string" or not is_chest(name) then name = nil end
         pick.name, pick.detour, pick.note = name, nil, ""
@@ -2735,8 +2749,15 @@ diag.section("Auto Farm tab", function()
     end
 
     -- every usable breakable of the zone, best first; also returns how many coins and chests are loaded there
+    local first_seen = {} -- coin id -> when it became available; older waves are visited first
+    local WAVE = 10       -- s
+
     local function candidates(position, now)
         local found, coin_count, chest_count, other_areas = {}, 0, 0, {}
+        local held_back = { landing = 0, unclickable = 0, retrying = 0, unticked = 0 }
+        for id in pairs(first_seen) do
+            if not coins:FindFirstChild(id) then first_seen[id] = nil end
+        end
         for _, folder in ipairs(coins:GetChildren()) do
             local name, coin = folder:GetAttribute("Name"), folder:FindFirstChild("Coin")
             local health, area = folder:GetAttribute("Health"), folder:GetAttribute("Area")
@@ -2754,11 +2775,22 @@ diag.section("Auto Farm tab", function()
                     else
                         wanted = options.chests
                     end
-                    if wanted and folder:GetAttribute("HasLanded") and not coin:GetAttribute("PreventClick")
-                        and (skip[folder.Name] or 0) <= now then
-                        table.insert(found, { id = folder.Name, folder = folder, coin = coin, chest = chest, name = name,
+                    local id = folder.Name
+                    if not wanted then
+                        held_back.unticked = held_back.unticked + 1
+                    elseif not folder:GetAttribute("HasLanded") then
+                        held_back.landing = held_back.landing + 1
+                    elseif coin:GetAttribute("PreventClick") then
+                        held_back.unclickable = held_back.unclickable + 1
+                    elseif (skip[id] or 0) > now then
+                        held_back.retrying = held_back.retrying + 1
+                        first_seen[id] = nil -- goes to the back of the queue
+                    else
+                        first_seen[id] = first_seen[id] or now
+                        table.insert(found, { id = id, folder = folder, coin = coin, chest = chest, name = name,
                             boss = chest and options.boss and is_boss(name) or false, health = health,
-                            distance = (coin.Position - position).Magnitude, score = coin_score(name, health) })
+                            distance = (coin.Position - position).Magnitude, score = coin_score(name, health),
+                            wave = math.floor(first_seen[id] / WAVE) })
                     end
                 end
             end
@@ -2766,10 +2798,14 @@ diag.section("Auto Farm tab", function()
         table.sort(found, function(a, b)
             if a.boss ~= b.boss then return a.boss end
             if options.chests_first and a.chest ~= b.chest then return a.chest end
-            if a.score ~= b.score then return a.score > b.score end
+            if options.sweep then
+                if a.wave ~= b.wave then return a.wave < b.wave end
+            elseif a.score ~= b.score then
+                return a.score > b.score
+            end
             return a.distance < b.distance
         end)
-        return found, coin_count, chest_count, other_areas
+        return found, coin_count, chest_count, other_areas, held_back
     end
 
     local function hold(target, uids)
@@ -2786,6 +2822,7 @@ diag.section("Auto Farm tab", function()
     end
 
     local function approach(target)
+        if hook.held then return end -- the hatcher owns the character position
         local root, character = root_part()
         if not (root and character) then return end
         character:PivotTo(CFrame.new(target.coin.Position + Vector3.new(0, 5, 6)))
@@ -2807,8 +2844,7 @@ diag.section("Auto Farm tab", function()
     -- returns true when at least one pet was sent
     local function send_pets(target, uids, my_run)
         local root = root_part()
-        if options.move and root and next(targets_held) == nil
-            and (target.coin.Position - root.Position).Magnitude > NEAR then
+        if options.move and root and (target.coin.Position - root.Position).Magnitude > NEAR then
             approach(target)
             if my_run ~= run_id or target.folder.Parent ~= coins then return false end
         end
@@ -3049,6 +3085,46 @@ diag.section("Auto Farm tab", function()
         return true
     end
 
+    -- ===== lootbags and orbs =====
+    -- ASSUMPTION (unverified): the game picks a drop up when the character stands on it
+    local LOOT = { EVERY = 2, PER_PASS = 10, RANGE = 250, RETRY = 6, DWELL = 0.15 }
+    local loot_retry = setmetatable({}, { __mode = "k" })
+    local loot = { next_at = 0, taken = 0, stayed = 0, note = "" }
+    local function collect_loot(my_run)
+        local root, character = root_part()
+        if not (root and character) or hook.held then return end
+        local home = character:GetPivot()
+        local visited, present, folders = {}, 0, 0
+        for _, folder_name in ipairs({ "Lootbags", "Orbs" }) do
+            local folder = library.Things:FindFirstChild(folder_name)
+            if folder then folders = folders + 1 end
+            for _, drop in ipairs(folder and folder:GetChildren() or {}) do
+                present = present + 1
+                local part = drop:IsA("BasePart") and drop or drop:FindFirstChildWhichIsA("BasePart", true)
+                if part and drop.Parent == folder and #visited < LOOT.PER_PASS
+                    and (loot_retry[drop] or 0) <= os.clock()
+                    and (part.Position - home.Position).Magnitude <= LOOT.RANGE then
+                    character:PivotTo(CFrame.new(part.Position + Vector3.new(0, 2, 0)))
+                    root.AssemblyLinearVelocity = Vector3.new()
+                    loot_retry[drop] = os.clock() + LOOT.RETRY
+                    table.insert(visited, drop)
+                    task.wait(LOOT.DWELL)
+                    if my_run ~= run_id or not character.Parent then return end
+                end
+            end
+        end
+        if #visited > 0 then
+            task.wait(0.2)
+            if my_run ~= run_id or not character.Parent then return end
+            for _, drop in ipairs(visited) do
+                if drop.Parent then loot.stayed = loot.stayed + 1 else loot.taken = loot.taken + 1 end
+            end
+            character:PivotTo(home)
+        end
+        loot.note = folders == 0 and "Loot: no Lootbags/Orbs folder in __THINGS"
+            or string.format("Loot: %d on ground, %d gone, %d stayed", present, loot.taken, loot.stayed)
+    end
+
     local function run(my_run)
         local best_ready, cycle_ready, zone_ready = 0, 0, 0
         while running and my_run == run_id and gui.Parent do
@@ -3102,7 +3178,7 @@ diag.section("Auto Farm tab", function()
                 pause = 1
             elseif library.WorldCmds.CanDoAction() then
                 check_targets(equipped)
-                local found, coin_count, chest_count, other_areas = candidates(root.Position, os.clock())
+                local found, coin_count, chest_count, other_areas, held_back = candidates(root.Position, os.clock())
                 if coin_count + chest_count == 0 and os.clock() >= zone_ready then
                     -- nothing of this zone is loaded: the character is probably somewhere else
                     zone_ready = os.clock() + ZONE_RETRY
@@ -3111,6 +3187,11 @@ diag.section("Auto Farm tab", function()
                 else
                     assign(found, equipped, my_run)
                     if my_run ~= run_id then return end
+                end
+                if options.loot and os.clock() >= loot.next_at then
+                    collect_loot(my_run)
+                    if my_run ~= run_id then return end
+                    loot.next_at = os.clock() + LOOT.EVERY
                 end
                 local used, sent = 0, 0
                 for _, held in pairs(targets_held) do used, sent = used + 1, sent + #held.pets end
@@ -3126,6 +3207,14 @@ diag.section("Auto Farm tab", function()
                 end
                 if send_mode == "click" then table.insert(lines, "Using click mode") end
                 if used == 0 and last_refusal then table.insert(lines, "Last refusal: " .. last_refusal) end
+                if held_back.landing + held_back.unclickable + held_back.retrying + held_back.unticked > 0 then
+                    table.insert(lines, string.format("Skipped: %d landing, %d unclickable, %d retrying, %d unticked",
+                        held_back.landing, held_back.unclickable, held_back.retrying, held_back.unticked))
+                end
+                if options.loot and loot.note ~= "" then table.insert(lines, loot.note) end
+                if options.move and hook.held then
+                    table.insert(lines, "Turn off 'TP to egg' so the farm can move")
+                end
                 status.Text = table.concat(lines, "\n")
             end
             counter.Text = "Broken: " .. broken_coins .. " coins, " .. broken_chests .. " chests"
@@ -3143,6 +3232,7 @@ diag.section("Auto Farm tab", function()
         run_id = run_id + 1
         send_mode, empty_replies, ever_joined, last_refusal = "direct", 0, false, nil
         table.clear(skip)
+        table.clear(first_seen)
         start_button.Text = "STOP"
         start_button.BackgroundColor3 = Color3.fromRGB(200, 65, 65)
         local my_run = run_id
@@ -6332,7 +6422,7 @@ diag.spawn("Auto claim", function()
     local recording = false
     local function show(note)
         local lines = { note or (#data.calls > 0 and ("Recorded: " .. #data.calls)
-            or "Nothing recorded: RECORD, then claim by hand") }
+            or "Auto claim clicks Ready! gifts. RECORD is a fallback") }
         for i = math.max(1, #data.calls - 2), #data.calls do
             local call = data.calls[i]
             if call then
@@ -6405,7 +6495,6 @@ diag.spawn("Auto claim", function()
         show()
     end
     hook.start_claim = function()
-        if #data.calls == 0 then return false, "record a claim first" end
         set_claim(true)
         return true
     end
@@ -6419,20 +6508,97 @@ diag.spawn("Auto claim", function()
     end)
     show()
 
-    while gui.Parent do
-        if data.auto and not recording then
-            for _, call in ipairs(data.calls) do
-                local send = hook.reward_raw[call.kind]
-                if send and data.auto and gui.Parent then
-                    local ok, result, reason = pcall(send, call.name, unpack(call.args, 1, call.count))
-                    if call.kind == "Invoke" then
-                        print("[PSX rewards] " .. call.name .. ": " .. tostring(ok and result) .. " " .. tostring(reason or ""))
+    -- presses the game's own reward buttons, so no remote name is needed
+    local READY = { ["ready"] = true, ["ready!"] = true, ["claim"] = true, ["claim!"] = true, ["redeem"] = true }
+    local PATH_WORDS = { "gift", "reward", "free" }
+    local NEVER = { "trad", "shop", "exclusive", "purchase", "buy", "psx" } -- never press inside these
+    local pressed_at, reported = setmetatable({}, { __mode = "k" }), {}
+    local function has(path, words)
+        for _, word in ipairs(words) do
+            if string.find(path, word, 1, true) then return true end
+        end
+        return false
+    end
+    local function button_of(item)
+        local node = item
+        while node and not node:IsA("ScreenGui") do
+            if node:IsA("GuiButton") then return node end
+            node = node.Parent
+        end
+        return item.Parent and item.Parent:FindFirstChildWhichIsA("GuiButton")
+    end
+    local function press(target)
+        for _, name in ipairs({ "Activated", "MouseButton1Click", "MouseButton1Down" }) do
+            if getconnections then
+                local count = 0
+                local ok, list = pcall(getconnections, target[name])
+                for _, connection in ipairs(ok and list or {}) do
+                    if pcall(function() connection:Fire() end) then count = count + 1 end
+                end
+                if count > 0 then return true end
+            elseif firesignal and name ~= "MouseButton1Down" then
+                if pcall(firesignal, target[name]) then return true end
+            end
+        end
+        return false
+    end
+    local function click_ready()
+        if not (getconnections or firesignal) then
+            return show("Executor cannot press buttons: use RECORD")
+        end
+        local player_gui = Player:FindFirstChildOfClass("PlayerGui")
+        local done = {}
+        for _, item in ipairs(player_gui and player_gui:GetDescendants() or {}) do
+            if (item:IsA("TextLabel") or item:IsA("TextButton"))
+                and READY[string.lower((string.gsub(item.Text, "^%s*(.-)%s*$", "%1")))] then
+                local path = item:GetFullName()
+                local lower = string.lower(path)
+                local target = button_of(item)
+                if has(lower, NEVER) then
+                    -- ignored on purpose
+                elseif not (target and has(lower, PATH_WORDS)) then
+                    if not reported[path] then
+                        reported[path] = true
+                        print("[PSX rewards] not pressed (" .. (target and "path has no gift/reward/free" or "no button")
+                            .. "): " .. path)
                     end
-                    task.wait(1)
+                elseif not done[target] and (pressed_at[target] or 0) <= os.clock() then
+                    done[target] = true
+                    pressed_at[target] = os.clock() + INTERVAL
+                    local sent = press(target)
+                    print("[PSX rewards] " .. (sent and "pressed " or "no handler on ") .. path)
+                    if sent then
+                        task.wait(1.5)
+                        local still = item.Parent and READY[string.lower(item.Text)]
+                        show((still and "Pressed, still ready: " or "Pressed: ") .. target.Name)
+                    end
+                    if not data.auto then return end
                 end
             end
         end
-        task.wait(INTERVAL)
+    end
+
+    local replay_at = 0
+    while gui.Parent do
+        if data.auto and not recording then
+            local ok, err = pcall(click_ready)
+            if not ok then warn("[PSX rewards] " .. tostring(err)) end
+            if os.clock() >= replay_at then
+                replay_at = os.clock() + INTERVAL
+                for _, call in ipairs(data.calls) do
+                    local send = hook.reward_raw[call.kind]
+                    if send and data.auto and gui.Parent then
+                        local sent, result, reason = pcall(send, call.name, unpack(call.args, 1, call.count))
+                        if call.kind == "Invoke" then
+                            print("[PSX rewards] " .. call.name .. ": " .. tostring(sent and result) .. " "
+                                .. tostring(reason or ""))
+                        end
+                        task.wait(1)
+                    end
+                end
+            end
+        end
+        task.wait(5)
     end
 end)
 -- Console commands (_G.psx) and the Delete emergency stop. Paste at the VERY END of the whole script.
@@ -10761,6 +10927,8 @@ diag.section("Plus finish", function()
         local character = Player.Character
         local root = character and character:FindFirstChild("HumanoidRootPart")
         if not root or hook.teleport then return end
+        local api = hook.farm_api
+        if api and api.running() and api.options.loot then return end -- the farm collects
         local home, visited = character:GetPivot(), 0
         for _, folder_name in ipairs({ "Lootbags", "Orbs" }) do
             local folder = library.Things:FindFirstChild(folder_name)
@@ -11866,7 +12034,7 @@ diag.section("Help buttons", function()
         ["Activity loadouts"] = "Give each activity a saved team and equip it in one tap.",
         ["Macro recorder"] = "Records keys and clicks, or write steps by hand. $name uses a value from a set line.",
         ["Background mode"] = "Turns rendering off and caps FPS while you are doing something else.",
-        ["Gifts and timed rewards"] = "For the Ready! gift and other rewards: press RECORD, claim it by hand once, then turn Auto claim on.",
+        ["Gifts and timed rewards"] = "Turn Auto claim on: it presses gift and reward buttons that show Ready!. RECORD is a fallback.",
         ["Session info"] = "Live performance and server details. Updates every second.",
         ["Income"] = "Your coins and diamonds, and how fast you earn them over the last 5 minutes.",
         ["Next area"] = "The next locked area, its price and about how long until you can buy it.",
