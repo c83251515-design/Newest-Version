@@ -1679,6 +1679,22 @@ gui.Destroying:Connect(function()
     pcall(RunService.Set3dRenderingEnabled, RunService, true)
 end)
 
+hook.toggles_api = {
+    get = function()
+        return { teleport = hook.teleport == true, afk = afk_on, potato = hook.potato ~= nil, render = rendering,
+            skip = next(skipped) ~= nil and not auto_skip and not hook.potato, turbo = hook.turbo_on == true }
+    end,
+    set = function(saved)
+        if type(saved.teleport) == "boolean" then set_teleport(saved.teleport) end
+        if type(saved.afk) == "boolean" and saved.afk ~= afk_on then set_afk(saved.afk) end
+        if type(saved.potato) == "boolean" then hook.set_potato(saved.potato) end
+        if type(saved.render) == "boolean" then hook.set_render(saved.render) end
+        if type(saved.skip) == "boolean" and not running and not hook.potato
+            and saved.skip ~= (next(skipped) ~= nil) then toggle_skip() end
+        if type(saved.turbo) == "boolean" and hook.set_turbo then hook.set_turbo(saved.turbo) end
+    end,
+}
+
 print("[PSX] GUI ready")
 end)
 if not game:GetService("Players").LocalPlayer:WaitForChild("PlayerGui"):FindFirstChild("PSXHatch") then
@@ -3502,11 +3518,18 @@ diag.section("Extras tab", function()
         state.notify_on = on
         refresh_webhook_label()
     end)
-    local webhook_label = make("TextLabel", alerts, 6, 44, 124, 30, "")
+    local url_box = make("TextBox", alerts, 6, 44, 124, 19, "")
+    url_box.ClearTextOnFocus = false
+    url_box.Text = ""
+    url_box.TextSize = 11
+    url_box.TextTruncate = Enum.TextTruncate.AtEnd
+    url_box.PlaceholderText = "paste webhook URL"
+    local webhook_label = make("TextLabel", alerts, 6, 64, 199, 13, "")
     webhook_label.BackgroundTransparency = 1
+    webhook_label.TextSize = 11
+    webhook_label.TextTruncate = Enum.TextTruncate.AtEnd
     webhook_label.TextXAlignment = Enum.TextXAlignment.Left
-    webhook_label.TextYAlignment = Enum.TextYAlignment.Top
-    local test_button = make("TextButton", alerts, 134, 48, 71, 22, "Test")
+    local test_button = make("TextButton", alerts, 134, 44, 71, 19, "Test")
     row(alerts, 78, "Notify words", function() return state.notify_words end,
         function(text) state.notify_words = string.sub(text, 1, 200) end)
     row(alerts, 102, "Stop on pet", function() return state.stop_words end,
@@ -3561,26 +3584,125 @@ diag.section("Extras tab", function()
     hook.stop_all = stop_all
 
     -- ===== webhook =====
-    local request_fn = request or http_request or (syn and syn.request) or (http and http.request)
-    local function webhook_url()
-        if not (isfile and readfile) then return nil, "executor has no readfile" end
-        if not isfile(CFG.WEBHOOK_FILE) then return nil, "create " .. CFG.WEBHOOK_FILE .. " with the URL" end
-        local ok, text = pcall(readfile, CFG.WEBHOOK_FILE)
-        if not ok then return nil, "cannot read " .. CFG.WEBHOOK_FILE end
-        local url = string.match(text, "^%s*(%S+)")
-        if url and (string.find(url, "^https://discord.com/api/webhooks/")
-            or string.find(url, "^https://discordapp.com/api/webhooks/")) then
-            return url
+    -- WEBHOOK SENDER BEGIN (self-contained: every outside function comes in through deps)
+    local function make_webhook(deps)
+        local HOSTS = { ["discord.com"] = true, ["discordapp.com"] = true,
+            ["ptb.discord.com"] = true, ["canary.discord.com"] = true }
+        local TRIES, MAX_QUEUE, GAP, MAX_WAIT = 4, 20, 0.6, 30
+        local queue, busy = {}, false
+
+        local function clean(text)
+            if type(text) ~= "string" then return nil end
+            text = string.match(text, "^%s*<?([^%s>]+)")
+            if not text then return nil end
+            local host, path = string.match(text, "^https://([%w%.%-]+)(/.*)$")
+            if not (host and HOSTS[string.lower(host)]) then return nil end
+            path = string.gsub(path, "^/api/v%d+/", "/api/")
+            path = string.gsub(path, "%?thread_id=%d+$", "")
+            if not string.match(path, "^/api/webhooks/%d+/[%w_%-]+/?$") then return nil end
+            return text
         end
-        return nil, "file does not hold a Discord webhook URL"
+
+        -- returns sent, description, seconds to wait before a retry (nil = do not retry)
+        local function attempt(url, body)
+            local ok, response = pcall(deps.request, { Url = url, Method = "POST",
+                Headers = { ["Content-Type"] = "application/json" }, Body = body })
+            if not ok or type(response) ~= "table" then return false, "request failed", 2 end
+            local code = tonumber(response.StatusCode or response.status_code or response.Status)
+            if code == 200 or code == 204 then return true, "sent" end
+            if code == 429 then
+                local decoded, data = pcall(deps.decode, response.Body or response.body or "")
+                local wait = decoded and type(data) == "table" and tonumber(data.retry_after) or 5
+                return false, "rate limited by Discord", math.min(wait + 0.25, MAX_WAIT)
+            end
+            if code == 401 or code == 403 or code == 404 then
+                return false, "Discord rejected the URL (HTTP " .. code .. "), copy it again"
+            end
+            if code and code >= 500 then return false, "Discord error " .. code, 3 end
+            return false, "HTTP " .. tostring(code or "?")
+        end
+
+        local function deliver(job)
+            local result
+            for try = 1, TRIES do
+                local sent, text, wait = attempt(job.url, job.body)
+                result = text
+                if sent or not wait or try == TRIES then return sent, result end
+                deps.wait(wait)
+            end
+            return false, result
+        end
+
+        local function finish(done, result)
+            if done then pcall(done, result) end
+        end
+
+        local function worker()
+            while queue[1] do
+                local job = table.remove(queue, 1)
+                local ran, sent, result = pcall(deliver, job)
+                if not ran then sent, result = false, "send error: " .. tostring(sent) end
+                if not sent then deps.warn("[PSX webhook] " .. result) end
+                finish(job.done, result)
+                deps.wait(GAP)
+            end
+            busy = false
+        end
+
+        -- done(result) is always called once; result is "sent" only after Discord accepted the message
+        local function send(url, content, done)
+            url = clean(url)
+            if not url then return finish(done, "not a Discord webhook URL") end
+            if not deps.request then return finish(done, "executor has no request function") end
+            if #queue >= MAX_QUEUE then return finish(done, "queue full, message dropped") end
+            local embeds = nil
+            if type(content) == "table" then embeds, content = content.embeds, content.content or "" end
+            content = tostring(content)
+            if #content > 1900 then
+                local cut = 1900
+                -- never cut a UTF-8 character in half
+                while cut > 0 and (string.byte(content, cut + 1) or 0) >= 128 and string.byte(content, cut + 1) < 192 do
+                    cut = cut - 1
+                end
+                content = string.sub(content, 1, cut) .. "..."
+            end
+            local ok, body = pcall(deps.encode, { username = "PSX", content = content, embeds = embeds,
+                allowed_mentions = { parse = {} } })
+            if not ok then return finish(done, "could not encode the message") end
+            table.insert(queue, { url = url, body = body, done = done })
+            if not busy then
+                busy = true
+                deps.spawn(worker)
+            end
+        end
+
+        return { clean = clean, send = send }
+    end
+    -- WEBHOOK SENDER END
+
+    local webhook = make_webhook({
+        request = request or http_request or (syn and syn.request) or (http and http.request),
+        encode = function(value) return HttpService:JSONEncode(value) end,
+        decode = function(text) return HttpService:JSONDecode(text) end,
+        wait = task.wait, spawn = task.spawn, warn = warn,
+    })
+    local session_url = nil -- kept here when the executor cannot write files
+    local function webhook_url()
+        if session_url then return session_url end
+        if not (isfile and readfile) then return nil, "paste the webhook URL in Extras" end
+        local ok, text = pcall(function() return isfile(CFG.WEBHOOK_FILE) and readfile(CFG.WEBHOOK_FILE) end)
+        if not ok then return nil, "cannot read " .. CFG.WEBHOOK_FILE end
+        if not text or not string.find(text, "%S") then return nil, "paste the webhook URL in Extras" end
+        local url = webhook.clean(text)
+        if url then return url end
+        return nil, "saved webhook URL is not valid"
     end
     function refresh_webhook_label()
-        if not state.notify_on then
-            webhook_label.Text = "Webhook off"
-            return
-        end
         local url, why = webhook_url()
-        webhook_label.Text = url and ("File OK: " .. CFG.WEBHOOK_FILE) or why
+        url_box.PlaceholderText = url and "URL saved (hidden)" or "paste webhook URL"
+        if not url then webhook_label.Text = why
+        elseif not state.notify_on then webhook_label.Text = "URL ok, hatch notify off"
+        else webhook_label.Text = "Webhook ready" end
     end
     local function send(text, done)
         local url, why = webhook_url()
@@ -3588,23 +3710,34 @@ diag.section("Extras tab", function()
             if done then done(why) end
             return
         end
-        if not request_fn then
-            if done then done("executor has no request function") end
-            return
-        end
-        task.spawn(function()
-            local ok, response = pcall(request_fn, {
-                Url = url, Method = "POST", Headers = { ["Content-Type"] = "application/json" },
-                Body = HttpService:JSONEncode({ username = "PSX", content = text, allowed_mentions = { parse = {} } }),
-            })
-            if not ok then warn("[PSX extras] webhook request failed") end
-            if done then
-                done(ok and ("HTTP " .. tostring(type(response) == "table" and response.StatusCode or "?"))
-                    or "request failed")
-            end
-        end)
+        webhook.send(url, text, done)
     end
     hook.send_webhook = send
+    hook.webhook_url = webhook_url
+    url_box.FocusLost:Connect(function()
+        local typed = string.match(url_box.Text, "^%s*(.-)%s*$")
+        url_box.Text = "" -- the URL is a secret, it is not left on screen
+        if typed == "" then return end
+        if string.lower(typed) == "clear" then
+            session_url = nil
+            if writefile then pcall(writefile, CFG.WEBHOOK_FILE, "") end
+            return refresh_webhook_label()
+        end
+        local url = webhook.clean(typed)
+        if not url then
+            webhook_label.Text = "Not a Discord webhook URL"
+            return
+        end
+        local wrote = writefile and pcall(writefile, CFG.WEBHOOK_FILE, url)
+        session_url = not wrote and url or nil
+        state.notify_on = true
+        for _, sync in ipairs(syncers) do sync() end
+        webhook_label.Text = "Testing..."
+        send("PSX webhook connected for " .. Player.Name, function(result)
+            webhook_label.Text = result == "sent" and (wrote and "Saved and sent" or "Sent, this session only")
+                or result
+        end)
+    end)
     test_button.MouseButton1Click:Connect(function()
         webhook_label.Text = "Sending test..."
         send("PSX test from " .. Player.Name, function(result) webhook_label.Text = "Test: " .. tostring(result) end)
@@ -3632,7 +3765,8 @@ diag.section("Extras tab", function()
                     if type(pet) == "table" and pet.id ~= nil then
                         local label, rarity, haystack = describe(pet)
                         if match_any(haystack, huge_list) then huges = huges + 1 end
-                        if state.notify_on and #lines < CFG.MAX_NOTIFY_PETS and match_any(haystack, notify_list) then
+                        if state.notify_on and #lines < CFG.MAX_NOTIFY_PETS and match_any(haystack, notify_list)
+                            and not (hook.discord_covers and hook.discord_covers(pet)) then
                             table.insert(lines, label .. " (" .. rarity .. ")")
                         end
                         if not stop_hit and match_any(haystack, stop_list) then stop_hit = label end
@@ -3683,17 +3817,7 @@ diag.section("Extras tab", function()
         last_saved = text
         return true
     end
-    local function load_config()
-        if not (isfile and readfile) then return false, "executor has no readfile" end
-        if not isfile(CFG.CONFIG_FILE) then return false, "no saved config yet" end
-        local ok, data = pcall(function() return HttpService:JSONDecode(readfile(CFG.CONFIG_FILE)) end)
-        if not ok or type(data) ~= "table" then
-            if writefile then pcall(function() writefile(CFG.CONFIG_FILE .. ".bak", readfile(CFG.CONFIG_FILE)) end) end
-            warn("[PSX extras] config unreadable, copy kept as " .. CFG.CONFIG_FILE .. ".bak")
-            return false, "config file unreadable"
-        end
-
-        local extras = data.extras
+    local function apply_extras(extras)
         if type(extras) == "table" then
             if type(extras.notify_on) == "boolean" then state.notify_on = extras.notify_on end
             if type(extras.notify_words) == "string" then state.notify_words = string.sub(extras.notify_words, 1, 200) end
@@ -3713,6 +3837,26 @@ diag.section("Extras tab", function()
                 if value then cycle.buys = math.floor(value) end
             end
         end
+    end
+    hook.extras_api = {
+        get = function() return snapshot().extras end,
+        set = function(extras)
+            apply_extras(extras)
+            for _, sync in ipairs(syncers) do sync() end
+            refresh_webhook_label()
+        end,
+    }
+    local function load_config()
+        if not (isfile and readfile) then return false, "executor has no readfile" end
+        if not isfile(CFG.CONFIG_FILE) then return false, "no saved config yet" end
+        local ok, data = pcall(function() return HttpService:JSONDecode(readfile(CFG.CONFIG_FILE)) end)
+        if not ok or type(data) ~= "table" then
+            if writefile then pcall(function() writefile(CFG.CONFIG_FILE .. ".bak", readfile(CFG.CONFIG_FILE)) end) end
+            warn("[PSX extras] config unreadable, copy kept as " .. CFG.CONFIG_FILE .. ".bak")
+            return false, "config file unreadable"
+        end
+
+        apply_extras(data.extras)
         if hook.hatch_api and type(data.hatch) == "table" then hook.hatch_api.set(data.hatch) end
         if hook.farm_api and type(data.farm) == "table" then
             local api = hook.farm_api
@@ -4284,40 +4428,14 @@ diag.section("Craft tab", function()
         return set
     end
 
-    -- ===== webhook (same file as the Extras tab) =====
-    local request_fn = request or http_request or (syn and syn.request) or (http and http.request)
+    -- ===== webhook: the Extras tab owns the URL and the sender =====
     local function webhook_url()
-        if not (isfile and readfile) then return nil, "executor has no readfile" end
-        if not isfile(CFG.WEBHOOK_FILE) then return nil, "create " .. CFG.WEBHOOK_FILE .. " with the URL" end
-        local ok, text = pcall(readfile, CFG.WEBHOOK_FILE)
-        if not ok then return nil, "cannot read " .. CFG.WEBHOOK_FILE end
-        local url = string.match(text, "^%s*(%S+)")
-        if url and (string.find(url, "^https://discord.com/api/webhooks/")
-            or string.find(url, "^https://discordapp.com/api/webhooks/")) then
-            return url
-        end
-        return nil, "file does not hold a Discord webhook URL"
+        if hook.webhook_url then return hook.webhook_url() end
+        return nil, "Extras tab did not load"
     end
     local function send(text, done)
-        local url, why = webhook_url()
-        if not url then
-            if done then done(why) end
-            return
-        end
-        if not request_fn then
-            if done then done("executor has no request function") end
-            return
-        end
-        task.spawn(function()
-            local ok, response = pcall(request_fn, {
-                Url = url, Method = "POST", Headers = { ["Content-Type"] = "application/json" },
-                Body = HttpService:JSONEncode({ username = "PSX", content = text, allowed_mentions = { parse = {} } }),
-            })
-            if done then
-                done(ok and ("HTTP " .. tostring(type(response) == "table" and response.StatusCode or "?"))
-                    or "request failed")
-            end
-        end)
+        if hook.send_webhook then return hook.send_webhook(text, done) end
+        if done then done("Extras tab did not load") end
     end
 
     -- ===== UI helpers =====
@@ -4940,6 +5058,8 @@ diag.section("Craft tab", function()
         end
     end
 
+    hook.config_api = { snapshot = profile_snapshot, apply = profile_apply }
+
     -- ===== Tools tab layout =====
     local profile_name = ""
     local profiles_box = section(tools_page, "Profiles", 0, 0, 211, 150)
@@ -4963,7 +5083,7 @@ diag.section("Craft tab", function()
         profile_name = string.sub(name_box.Text, 1, 40)
         if profile_name == "" then return show_profiles("Type a name first") end
         local all = read_profiles()
-        all[profile_name] = profile_snapshot()
+        all[profile_name] = (hook.config_snapshot or profile_snapshot)()
         local ok, why = write_profiles(all)
         show_profiles(ok and ("Saved " .. profile_name) or ("Save failed: " .. tostring(why)))
     end)
@@ -4971,7 +5091,7 @@ diag.section("Craft tab", function()
         profile_name = string.sub(name_box.Text, 1, 40)
         local data = read_profiles()[profile_name]
         if type(data) ~= "table" then return show_profiles("No profile named " .. profile_name) end
-        profile_apply(data)
+        ;(hook.config_apply or profile_apply)(data)
         show_profiles("Loaded " .. profile_name)
     end)
     delete_profile.MouseButton1Click:Connect(function()
@@ -5013,6 +5133,7 @@ diag.section("Craft tab", function()
         hook_label.Text = url and ("Webhook file OK: " .. CFG.WEBHOOK_FILE) or why
     end
     show_webhook()
+    tools_tab.MouseButton1Click:Connect(show_webhook)
 
     local report_box = section(tools_page, "Status report", 217, 118, 211, 104)
     checkbox(report_box, 22, "Send report", function() return state.report_on end,
@@ -5934,12 +6055,7 @@ diag.section("More tab", function() -- own function scope: keeps the main chunk 
     end
 
     local function alert(text)
-        local request_fn = request or http_request or (syn and syn.request) or (http and http.request)
-        if not (request_fn and isfile and readfile and isfile(CFG.WEBHOOK_FILE)) then return end
-        local url = string.match(readfile(CFG.WEBHOOK_FILE), "^%s*(%S+)")
-        if not (url and string.find(url, "^https://discord%a*.com/api/webhooks/")) then return end
-        pcall(request_fn, { Url = url, Method = "POST", Headers = { ["Content-Type"] = "application/json" },
-            Body = HttpService:JSONEncode({ content = text, allowed_mentions = { parse = {} } }) })
+        if hook.send_webhook then hook.send_webhook(text) end
     end
     local function leave(reason)
         Player:Kick("PSX anti staff: " .. reason)
@@ -10230,7 +10346,7 @@ diag.section("Trading tools", function()
 
     -- ===== price changes and alert switches =====
     local changes_view = view_frame()
-    local alert_on, discord_on = true, true
+    local alert_on, discord_on = true, false
     api.source_label.Parent, api.refresh_button.Parent = changes_view, changes_view
     api.source_label.Position, api.source_label.Size = UDim2.fromOffset(88, 0), UDim2.fromOffset(340, 22)
     api.refresh_button.Position = UDim2.fromOffset(0, 0)
@@ -10241,7 +10357,7 @@ diag.section("Trading tools", function()
             item.Text = text .. (get() and ": ON" or ": OFF")
         end)
         item.TextSize = 11
-        item.Text = text .. ": ON"
+        item.Text = text .. (get() and ": ON" or ": OFF")
     end
     toggle(0, 140, "Hatch alert", function() return alert_on end, function(on) alert_on = on end)
     toggle(144, 140, "Discord", function() return discord_on end, function(on) discord_on = on end)
@@ -11758,6 +11874,532 @@ diag.section("Pro tools", function()
     print("[PSX pro] tools built")
 end)
 
+-- Discord alerts: huge / exclusive / mythical hatches with the pet's icon, merchant and Exclusive shop notices.
+-- Keep before "Organize tabs", which moves this panel into the Extras tab.
+diag.section("Discord alerts", function()
+    local Players = game:GetService("Players")
+    local HttpService = game:GetService("HttpService")
+    local Player = Players.LocalPlayer
+    local PlayerGui = Player:WaitForChild("PlayerGui")
+    local gui = PlayerGui:WaitForChild("PSXHatch", 10)
+    local hook = (getgenv and getgenv() or _G).psx_hook
+    local stage = gui and gui:FindFirstChild("PSXStage")
+    if not (hook and stage and hook.send_webhook) or gui:GetAttribute("Discord") then
+        warn("[PSX discord] needs the Extras and Extra features blocks")
+        return
+    end
+    gui:SetAttribute("Discord", true)
+    local library = require(game:GetService("ReplicatedStorage"):WaitForChild("Framework"):WaitForChild("Library"))
+
+    local CFG = {
+        FILE = "psx_discord_" .. Player.Name .. ".json",
+        -- returns a normal https image link for a Roblox asset id; Discord cannot show rbxassetid://
+        THUMBNAIL = "https://thumbnails.roblox.com/v1/assets?assetIds=%s&size=420x420&format=Png",
+        SCAN_EVERY = 5,   -- s between merchant text scans
+        COOLDOWN = 300,   -- s before the merchant is reported again
+    }
+    local COLORS = { huge = 0xFF286E, exclusive = 0xBE6EFF, mythical = 0xFF8C00, merchant = 0x3C8CFF, shop = 0xE6C83C }
+
+    local cfg = { huge = true, exclusive = false, mythical = false, merchant = true, shop = false,
+        merchant_words = "merchant" }
+    if isfile and readfile then
+        local ok, data = pcall(function()
+            return isfile(CFG.FILE) and HttpService:JSONDecode(readfile(CFG.FILE)) or nil
+        end)
+        if ok and type(data) == "table" then
+            for key, value in pairs(data) do
+                if cfg[key] ~= nil and type(value) == type(cfg[key]) then cfg[key] = value end
+            end
+        end
+    end
+    local function save()
+        if writefile then pcall(function() writefile(CFG.FILE, HttpService:JSONEncode(cfg)) end) end
+    end
+
+    -- ===== pet icons =====
+    local icons = {} -- asset id -> https link
+    local function asset_of(value)
+        return type(value) == "string" and string.match(value, "%d%d%d+") or nil
+    end
+    local function icon_url(id)
+        if not id then return nil end
+        if icons[id] then return icons[id] end
+        for _ = 1, 3 do
+            local ok, data = pcall(function()
+                return HttpService:JSONDecode(game:HttpGet(string.format(CFG.THUMBNAIL, id)))
+            end)
+            local entry = ok and type(data) == "table" and type(data.data) == "table" and data.data[1]
+            if entry and entry.state == "Completed" and type(entry.imageUrl) == "string" then
+                icons[id] = entry.imageUrl
+                return entry.imageUrl
+            end
+            if not (entry and entry.state == "Pending") then break end
+            task.wait(1)
+        end
+        warn("[PSX discord] no icon link for asset " .. id)
+        return nil
+    end
+
+    -- which switch, if any, wants this pet
+    local function kind_of(pet)
+        if type(pet) ~= "table" or pet.id == nil then return nil end
+        local info = library.Directory.Pets[tostring(pet.id)]
+        if not info then return nil end
+        if info.huge then return cfg.huge and "huge" or nil, info end
+        if info.rarity == "Exclusive" then return cfg.exclusive and "exclusive" or nil, info end
+        if info.rarity == "Mythical" then return cfg.mythical and "mythical" or nil, info end
+        return nil
+    end
+    -- the Extras text alert skips pets that get a picture here, so nothing is sent twice
+    hook.discord_covers = function(pet) return kind_of(pet) ~= nil end
+
+    local function pet_embed(pet, kind, info, heading, egg)
+        local variant = pet.dm and "Dark Matter " or pet.r and "Rainbow " or pet.g and "Golden " or ""
+        -- there is no rainbow picture: the game tints the normal one
+        local picture = (pet.dm and asset_of(info.darkMatterThumbnail)) or (pet.g and asset_of(info.goldenThumbnail))
+            or asset_of(info.thumbnail)
+        local lines = { "**" .. variant .. tostring(info.name or info.displayName or pet.id) .. "**",
+            "Rarity: " .. tostring(info.rarity or "?") }
+        if egg then table.insert(lines, "Egg: " .. tostring(egg)) end
+        table.insert(lines, "Account: " .. Player.Name)
+        local embed = { title = heading, description = table.concat(lines, "\n"), color = COLORS[kind] }
+        local url = icon_url(picture)
+        if url then embed.image = { url = url } end
+        return embed
+    end
+
+    -- ===== panel =====
+    local CONTROL, SECTION, LINE = Color3.fromRGB(33, 33, 37), Color3.fromRGB(23, 23, 26), Color3.fromRGB(52, 52, 58)
+    local TEXT, PINK = Color3.fromRGB(215, 215, 220), Color3.fromRGB(255, 40, 110)
+    local function make(class, parent, x, y, w, h, text)
+        local item = Instance.new(class)
+        item.Position, item.Size = UDim2.fromOffset(x, y), UDim2.fromOffset(w, h)
+        item.BackgroundColor3, item.BorderSizePixel = CONTROL, 0
+        if class == "TextButton" or class == "TextLabel" or class == "TextBox" then
+            item.Font, item.TextSize, item.TextColor3 = Enum.Font.Code, 12, TEXT
+            item.TextWrapped, item.Text = true, text or ""
+        end
+        item.Parent = parent
+        return item
+    end
+    local panel = make("Frame", stage, 0, 0, 428, 260)
+    panel.BackgroundColor3 = SECTION
+    local stroke = Instance.new("UIStroke")
+    stroke.Color, stroke.Parent = LINE, panel
+    make("Frame", panel, 0, 0, 428, 1).BackgroundColor3 = PINK
+    make("TextLabel", panel, 0, 3, 428, 18, "Discord alerts").BackgroundTransparency = 1
+    local shows = {}
+    local function checkbox(y, text, key)
+        local button = make("TextButton", panel, 6, y, 260, 20)
+        button.BackgroundTransparency = 1
+        button.TextXAlignment = Enum.TextXAlignment.Left
+        local function show()
+            button.Text = (cfg[key] and "[x] " or "[  ] ") .. text
+        end
+        button.MouseButton1Click:Connect(function()
+            cfg[key] = not cfg[key]
+            show()
+            save()
+        end)
+        table.insert(shows, show)
+        show()
+    end
+    checkbox(24, "Huge pet hatched", "huge")
+    checkbox(46, "Exclusive pet hatched", "exclusive")
+    checkbox(68, "Mythical pet hatched", "mythical")
+    checkbox(90, "Merchant appeared", "merchant")
+    checkbox(112, "Exclusive shop changed", "shop")
+    make("TextLabel", panel, 6, 138, 130, 20, "Merchant words").BackgroundTransparency = 1
+    local words_box = make("TextBox", panel, 140, 138, 282, 20, cfg.merchant_words)
+    words_box.ClearTextOnFocus = false
+    words_box.FocusLost:Connect(function()
+        cfg.merchant_words = string.sub(words_box.Text, 1, 100)
+        save()
+    end)
+    hook.discord_api = {
+        get = function() return table.clone(cfg) end,
+        set = function(saved)
+            for key, value in pairs(saved) do
+                if cfg[key] ~= nil and type(value) == type(cfg[key]) then cfg[key] = value end
+            end
+            for _, show in ipairs(shows) do show() end
+            words_box.Text = cfg.merchant_words
+            save()
+        end,
+    }
+    local test_button = make("TextButton", panel, 6, 166, 260, 22, "Send test huge pet")
+    local status = make("TextLabel", panel, 6, 194, 416, 60, "Paste the webhook URL on the Extras main page first")
+
+    local function send(embeds, what)
+        hook.send_webhook({ embeds = embeds }, function(result)
+            status.Text = what .. ": " .. tostring(result)
+        end)
+    end
+
+    test_button.MouseButton1Click:Connect(function()
+        status.Text = "Getting the icon..."
+        task.spawn(function()
+            local ids = {}
+            for id, info in pairs(library.Directory.Pets) do
+                if info.huge and asset_of(info.thumbnail) then table.insert(ids, id) end
+            end
+            table.sort(ids, function(a, b) return (tonumber(a) or 0) < (tonumber(b) or 0) end)
+            if not ids[1] then status.Text = "No huge pet with an icon in Directory.Pets" return end
+            local info = library.Directory.Pets[ids[1]]
+            local embed = pet_embed({ id = ids[1] }, "huge", info, "TEST (not a real hatch)")
+            send({ embed }, embed.image and "Test with icon" or "Test without icon")
+        end)
+    end)
+
+    -- ===== hatches =====
+    local connections = {}
+    local function listen(name, handler)
+        local ok, result = pcall(function() return library.Network.Fired(name):Connect(handler) end)
+        if ok then table.insert(connections, result)
+        else warn("[PSX discord] event " .. name .. " unavailable: " .. tostring(result)) end
+    end
+    listen("Open Egg", function(egg, pets)
+        if type(pets) ~= "table" then return end
+        local wanted = {}
+        for _, pet in pairs(pets) do
+            local kind, info = kind_of(pet)
+            if kind then table.insert(wanted, { pet, kind, info }) end
+        end
+        if #wanted == 0 then return end
+        task.spawn(function()
+            local embeds = {}
+            for i, entry in ipairs(wanted) do
+                table.insert(embeds, pet_embed(entry[1], entry[2], entry[3],
+                    string.upper(string.sub(entry[2], 1, 1)) .. string.sub(entry[2], 2) .. " pet hatched!", egg))
+                -- Discord takes at most 10 pictures per message
+                if #embeds == 10 or i == #wanted then
+                    send(embeds, "Hatch")
+                    embeds = {}
+                end
+            end
+        end)
+    end)
+    listen("Exclusive Pets Swapped", function()
+        if cfg.shop then
+            send({ { title = "Exclusive shop changed", description = "Account: " .. Player.Name,
+                color = COLORS.shop } }, "Shop")
+        end
+    end)
+
+    -- ===== merchant =====
+    -- UNVERIFIED: the dump names no merchant event, so this watches system chat, on-screen text and new models
+    local next_merchant = 0
+    local function has_word(text)
+        local lower = string.lower(text)
+        for word in string.gmatch(string.lower(cfg.merchant_words), "[^,]+") do
+            word = string.match(word, "^%s*(.-)%s*$")
+            if word ~= "" and string.find(lower, word, 1, true) then return true end
+        end
+        return false
+    end
+    local function merchant_seen(source)
+        if not cfg.merchant or os.clock() < next_merchant then return end
+        next_merchant = os.clock() + CFG.COOLDOWN
+        send({ { title = "Merchant spotted", color = COLORS.merchant,
+            description = string.sub(source, 1, 200) .. "\nAccount: " .. Player.Name } }, "Merchant")
+    end
+    local function model_seen(item)
+        if item:IsA("Model") and has_word(item.Name) then merchant_seen("In the world: " .. item.Name) end
+    end
+    table.insert(connections, workspace.DescendantAdded:Connect(model_seen))
+    pcall(function()
+        table.insert(connections, game:GetService("TextChatService").MessageReceived:Connect(function(message)
+            -- system messages only, so a player typing "merchant" does not count
+            if message.TextSource == nil and has_word(message.Text) then merchant_seen("Chat: " .. message.Text) end
+        end))
+    end)
+
+    local function visible(item)
+        while item and item ~= PlayerGui do
+            if item:IsA("ScreenGui") then
+                local name = item.Name
+                return item.Enabled and name ~= "Chat" and string.sub(name, 1, 3) ~= "PSX"
+            end
+            if item:IsA("GuiObject") and not item.Visible then return false end
+            item = item.Parent
+        end
+        return false
+    end
+    local before = nil -- texts seen by the previous scan; the first scan only fills it
+    local function scan_text()
+        local now = {}
+        for _, item in ipairs(PlayerGui:GetDescendants()) do
+            if item:IsA("TextLabel") and has_word(item.Text) and visible(item) then
+                -- digits are dropped so a countdown does not count as a new message every second
+                local key = item:GetFullName() .. "|" .. (string.gsub(item.Text, "%d", ""))
+                now[key] = true
+                if before and not before[key] then merchant_seen("On screen: " .. item.Text) end
+            end
+        end
+        before = now
+    end
+
+    local alive = true
+    gui.Destroying:Connect(function()
+        alive = false
+        for _, connection in ipairs(connections) do connection:Disconnect() end
+    end)
+    task.spawn(function()
+        for _, item in ipairs(workspace:GetDescendants()) do model_seen(item) end
+        while alive and gui.Parent do
+            if cfg.merchant then
+                local ok, err = pcall(scan_text)
+                if not ok then warn("[PSX discord] scan: " .. tostring(err)) end
+            else
+                before = nil
+            end
+            task.wait(CFG.SCAN_EVERY)
+        end
+    end)
+    print("[PSX discord] alerts ready")
+end)
+
+-- Configs: named sets of settings, one of which loads by itself at start.
+-- Keep before "Organize tabs", which moves this panel into the Extras tab.
+diag.section("Configs", function()
+    local HttpService = game:GetService("HttpService")
+    local Player = game:GetService("Players").LocalPlayer
+    local gui = Player:WaitForChild("PlayerGui"):WaitForChild("PSXHatch", 10)
+    local hook = (getgenv and getgenv() or _G).psx_hook
+    local stage = gui and gui:FindFirstChild("PSXStage")
+    if not (hook and stage and hook.config_api) or gui:GetAttribute("Configs") then
+        warn("[PSX config] needs the Craft and Extra features blocks")
+        return
+    end
+    gui:SetAttribute("Configs", true)
+
+    local FILE = "psx_profiles_" .. Player.Name .. ".json" -- the same file as Craft > Tools > Profiles
+    local META = "psx_autoload_" .. Player.Name .. ".json"
+    local LOAD_AFTER = 3   -- s, so every tab exists before settings are applied
+    local SAVE_EVERY = 15  -- s
+
+    -- nil means the file exists but cannot be read: it is then never overwritten
+    local function read_json(path)
+        if not (isfile and readfile) then return {} end
+        local ok, data = pcall(function()
+            if not isfile(path) then return {} end
+            return HttpService:JSONDecode(readfile(path))
+        end)
+        if ok and type(data) == "table" then return data end
+        return nil
+    end
+    local function write_json(path, data)
+        if not writefile then return false end
+        return (pcall(function() writefile(path, HttpService:JSONEncode(data)) end))
+    end
+
+    local meta = { auto = "", autosave = true }
+    for key, value in pairs(read_json(META) or {}) do
+        if meta[key] ~= nil and type(value) == type(meta[key]) then meta[key] = value end
+    end
+
+    local function full_snapshot()
+        local data = hook.config_api.snapshot()
+        if hook.extras_api then data.extras = hook.extras_api.get() end
+        if hook.toggles_api then data.toggles = hook.toggles_api.get() end
+        if hook.discord_api then data.discord = hook.discord_api.get() end
+        if hook.claim_running then data.claim = hook.claim_running() == true end
+        return data
+    end
+    -- each part is applied on its own, so one failure does not lose the rest
+    local function full_apply(data)
+        local failed = {}
+        local function part(name, fn)
+            local ok, err = pcall(fn)
+            if not ok then
+                table.insert(failed, name)
+                warn("[PSX config] " .. name .. ": " .. tostring(err))
+            end
+        end
+        part("hatch and farm", function() hook.config_api.apply(data) end)
+        part("extras", function()
+            if hook.extras_api and type(data.extras) == "table" then hook.extras_api.set(data.extras) end
+        end)
+        part("discord", function()
+            if hook.discord_api and type(data.discord) == "table" then hook.discord_api.set(data.discord) end
+        end)
+        part("switches", function()
+            if hook.toggles_api and type(data.toggles) == "table" then hook.toggles_api.set(data.toggles) end
+        end)
+        part("auto claim", function()
+            if data.claim == true and hook.start_claim then hook.start_claim()
+            elseif data.claim == false and hook.stop_claim then hook.stop_claim() end
+        end)
+        return failed
+    end
+    hook.config_snapshot, hook.config_apply = full_snapshot, full_apply
+
+    -- ===== panel =====
+    local CONTROL, SECTION, LINE = Color3.fromRGB(33, 33, 37), Color3.fromRGB(23, 23, 26), Color3.fromRGB(52, 52, 58)
+    local TEXT, PINK = Color3.fromRGB(215, 215, 220), Color3.fromRGB(255, 40, 110)
+    local function make(class, parent, x, y, w, h, text)
+        local item = Instance.new(class)
+        item.Position, item.Size = UDim2.fromOffset(x, y), UDim2.fromOffset(w, h)
+        item.BackgroundColor3, item.BorderSizePixel = CONTROL, 0
+        if class == "TextButton" or class == "TextLabel" or class == "TextBox" then
+            item.Font, item.TextSize, item.TextColor3 = Enum.Font.Code, 12, TEXT
+            item.TextWrapped, item.Text = true, text or ""
+        end
+        item.Parent = parent
+        return item
+    end
+    local panel = make("Frame", stage, 0, 0, 428, 362)
+    panel.BackgroundColor3 = SECTION
+    local stroke = Instance.new("UIStroke")
+    stroke.Color, stroke.Parent = LINE, panel
+    make("Frame", panel, 0, 0, 428, 1).BackgroundColor3 = PINK
+    make("TextLabel", panel, 0, 3, 428, 18, "My configs").BackgroundTransparency = 1
+    local name_box = make("TextBox", panel, 6, 24, 300, 22)
+    name_box.ClearTextOnFocus = false
+    name_box.PlaceholderText = "config name, e.g. farm"
+    local create_button = make("TextButton", panel, 312, 24, 110, 22, "Create / save")
+    local list = make("ScrollingFrame", panel, 6, 52, 416, 236)
+    list.BackgroundColor3 = SECTION
+    list.ScrollBarThickness = 4
+    list.CanvasSize = UDim2.new()
+    local autosave_button = make("TextButton", panel, 6, 294, 300, 20)
+    autosave_button.BackgroundTransparency = 1
+    autosave_button.TextXAlignment = Enum.TextXAlignment.Left
+    local status = make("TextLabel", panel, 6, 318, 416, 40, "")
+
+    local function show_autosave()
+        autosave_button.Text = (meta.autosave and "[x] " or "[  ] ") .. "Auto save my changes"
+    end
+    local delete_armed = nil
+    local show_list
+    local function set_auto(name)
+        meta.auto = name
+        if not write_json(META, meta) then status.Text = "Cannot write files: auto load will not be remembered" end
+    end
+    local function save_as(name)
+        local all = read_json(FILE)
+        if not all then return false, FILE .. " is unreadable, not overwritten" end
+        all[name] = full_snapshot()
+        if not write_json(FILE, all) then return false, "cannot write files" end
+        return true
+    end
+    local function load_named(name)
+        local all = read_json(FILE)
+        local data = all and all[name]
+        if type(data) ~= "table" then
+            status.Text = "No readable config named " .. name
+            return false
+        end
+        local failed = full_apply(data)
+        status.Text = #failed == 0 and ("Loaded " .. name)
+            or ("Loaded " .. name .. ", failed: " .. table.concat(failed, ", "))
+        return #failed == 0
+    end
+
+    -- autosave waits until the auto config has loaded, so defaults never overwrite it
+    local ready = false
+    show_list = function()
+        for _, child in ipairs(list:GetChildren()) do child:Destroy() end
+        local names = {}
+        for name in pairs(read_json(FILE) or {}) do table.insert(names, name) end
+        table.sort(names)
+        for i, name in ipairs(names) do
+            local y = (i - 1) * 26
+            make("TextLabel", list, 0, y, 190, 22, name).TextXAlignment = Enum.TextXAlignment.Left
+            make("TextButton", list, 194, y, 56, 22, "Load").MouseButton1Click:Connect(function()
+                name_box.Text = name
+                -- loading another config moves auto load with it, so autosave cannot mix two configs
+                if load_named(name) then
+                    set_auto(name)
+                    ready = true
+                    show_list()
+                end
+            end)
+            local auto = make("TextButton", list, 254, y, 96, 22, meta.auto == name and "AUTO LOAD" or "set auto")
+            auto.TextColor3 = meta.auto == name and PINK or TEXT
+            auto.MouseButton1Click:Connect(function()
+                if meta.auto == name then
+                    set_auto("")
+                    ready = false
+                elseif load_named(name) then
+                    set_auto(name)
+                    ready = true
+                end
+                show_list()
+            end)
+            local delete = make("TextButton", list, 354, y, 56, 22, "Delete")
+            delete.MouseButton1Click:Connect(function()
+                if delete_armed ~= name then
+                    delete_armed = name
+                    delete.Text = "Sure?"
+                    return
+                end
+                delete_armed = nil
+                local all = read_json(FILE)
+                if not all then status.Text = FILE .. " is unreadable" return end
+                all[name] = nil
+                if not write_json(FILE, all) then status.Text = "Cannot write files" return end
+                if meta.auto == name then set_auto("") ready = false end
+                status.Text = "Deleted " .. name
+                show_list()
+            end)
+        end
+        list.CanvasSize = UDim2.fromOffset(0, #names * 26)
+    end
+
+    create_button.MouseButton1Click:Connect(function()
+        local name = string.sub(string.match(name_box.Text, "^%s*(.-)%s*$"), 1, 40)
+        if name == "" then status.Text = "Type a name first" return end
+        local ok, why = save_as(name)
+        if not ok then status.Text = "Not saved: " .. why return end
+        set_auto(name)
+        ready = true
+        status.Text = "Saved " .. name .. ". It loads by itself next time."
+        show_list()
+    end)
+    autosave_button.MouseButton1Click:Connect(function()
+        meta.autosave = not meta.autosave
+        write_json(META, meta)
+        show_autosave()
+    end)
+    show_autosave()
+    show_list()
+
+    local function autosave()
+        if not (ready and meta.autosave and meta.auto ~= "") then return end
+        -- a running job changes some settings for a while (hunt, queue, egg fallback): wait until it stops
+        if hook.hatch_running and hook.hatch_running() then return end
+        local all = read_json(FILE)
+        local old = all and all[meta.auto]
+        if type(old) ~= "table" then return end
+        local data = full_snapshot()
+        -- away and background mode switch graphics off for a while: only Create / save stores those
+        if type(old.toggles) == "table" and data.toggles then
+            data.toggles.potato, data.toggles.render = old.toggles.potato, old.toggles.render
+        end
+        all[meta.auto] = data
+        write_json(FILE, all)
+    end
+
+    local alive = true
+    gui.Destroying:Connect(function() alive = false end)
+    task.spawn(function()
+        task.wait(LOAD_AFTER)
+        if not (alive and gui.Parent) then return end
+        if meta.auto ~= "" and not ready then
+            name_box.Text = meta.auto
+            ready = load_named(meta.auto)
+            if ready then print("[PSX config] auto loaded " .. meta.auto) end
+        end
+        while alive and gui.Parent do
+            task.wait(SAVE_EVERY)
+            local ok, err = pcall(autosave)
+            if not ok then warn("[PSX config] autosave: " .. tostring(err)) end
+        end
+    end)
+    print("[PSX config] configs ready")
+end)
+
 -- Organize tabs: moves every extra panel into the tab it belongs to, as sub tabs in the page header.
 -- Keep after the Sidebar and finishing blocks, before Help buttons.
 diag.section("Organize tabs", function()
@@ -11811,6 +12453,8 @@ diag.section("Organize tabs", function()
         } },
         { key = "Extras", anchor = "Config", subs = {
             { "Queue", { { "Task queue", 0, 0, 428, 362 } } },
+            { "Discord", { { "Discord alerts", 0, 0, 428, 260 } } },
+            { "Configs", { { "My configs", 0, 0, 428, 362 } } },
             { "Macro", { { "Macro recorder", 0, 0, 428, 250 }, { "Background mode", 0, 256, 428, 106 } } },
         } },
         { key = "Controls", anchor = "Key Binds", main = {
@@ -12026,6 +12670,8 @@ diag.section("Help buttons", function()
     gui:SetAttribute("Help", true)
 
     local TEXTS = {
+        ["Discord alerts"] = "Sends hatches with the pet picture, merchant and shop notices to your webhook.",
+        ["My configs"] = "Type a name and press Create / save. The config marked AUTO LOAD is applied at start.",
         ["You give"] = "Type a pet you would give and press Add. Tap a row to remove it.",
         ["You get"] = "Type a pet you would receive and press Add. Tap a row to remove it.",
         ["Deal check"] = "Compares both sides using your own values. It never trades for you.",
@@ -12070,7 +12716,7 @@ diag.section("Help buttons", function()
         ["Targets"] = "Choose what your pets attack.",
         ["Progress"] = "Unlocks new zones and moves to the best one for you.",
         ["Farm"] = "Starts or stops auto farming. Chest to break: pick a zone first, then the chest.",
-        ["Alerts and stop"] = "Sends alerts and stops when your conditions are met.",
+        ["Alerts and stop"] = "Paste a Discord webhook URL (type clear to remove it), then Test. Stops when your conditions are met.",
         ["Config"] = "Saves or loads your settings.",
         ["Farm > hatch cycle"] = "Farms coins, then hatches, then repeats.",
         ["Low resource"] = "Limits FPS to use less CPU.",
@@ -12214,10 +12860,12 @@ diag.section("Turbo switch", function()
     button.BackgroundColor3 = hook.turbo_on and PINK or CONTROL
     button.Parent = frame
 
-    button.MouseButton1Click:Connect(function()
-        hook.turbo_on = not hook.turbo_on
-        button.BackgroundColor3 = hook.turbo_on and PINK or CONTROL
-        if writefile then pcall(writefile, FILE, hook.turbo_on and "1" or "0") end
-    end)
+    local function set_turbo(on)
+        hook.turbo_on = on
+        button.BackgroundColor3 = on and PINK or CONTROL
+        if writefile then pcall(writefile, FILE, on and "1" or "0") end
+    end
+    hook.set_turbo = set_turbo
+    button.MouseButton1Click:Connect(function() set_turbo(not hook.turbo_on) end)
     print("[PSX turbo] switch added, Turbo " .. (hook.turbo_on and "ON" or "OFF"))
 end)
