@@ -3514,6 +3514,7 @@ diag.section("Extras tab", function()
             end
         end)
     end
+    hook.send_webhook = send
     test_button.MouseButton1Click:Connect(function()
         webhook_label.Text = "Sending test..."
         send("PSX test from " .. Player.Name, function(result) webhook_label.Text = "Test: " .. tostring(result) end)
@@ -9419,6 +9420,7 @@ diag.section("Trading tab", function()
     local lists, totals = {}, {}
     local verdict, show_list
     local show_trade
+    local api = {} -- shared with the Trading tools block below
 
     local function side_total(side)
         local sum, missing = 0, 0
@@ -9460,6 +9462,13 @@ diag.section("Trading tab", function()
             verdict.Text = "You lose " .. short(mine - theirs)
             verdict.TextColor3 = RED
         end
+        if api.judge then
+            local word, color, why = api.judge(sides[1], sides[2])
+            if word then
+                verdict.Text = word .. " (" .. why .. ")\n" .. verdict.Text
+                verdict.TextColor3 = color
+            end
+        end
     end
 
     -- ===== picker =====
@@ -9485,10 +9494,11 @@ diag.section("Trading tab", function()
         for i = 1, math.min(#matches, SHOWN_MAX) do
             local entry = matches[i]
             local row = button(results, 0, (i - 1) * 36, 420, 34, "", function()
+                picker.Visible = false
+                if type(picking) == "function" then picking(entry, variant) return end
                 if #sides[picking] < SIDE_MAX then
                     table.insert(sides[picking], { entry = entry, variant = variant })
                 end
-                picker.Visible = false
                 show_trade()
             end)
             icon(row, 2, 2, 30, entry, variant)
@@ -9576,16 +9586,28 @@ diag.section("Trading tab", function()
     end
     filter:GetPropertyChangedSignal("Text"):Connect(function() show_list() end)
 
-    local sub = {}
+    local views, sub_x = {}, 0
     local function show_view(which)
-        calculator.Visible, list_view.Visible = which == 1, which == 2
-        for i, item in ipairs(sub) do item.TextColor3 = i == which and PINK or TEXT end
         picker.Visible = false
         load_own()
-        if which == 1 then show_trade() else show_list() end
+        for i, view in ipairs(views) do
+            view.frame.Visible = i == which
+            view.button.TextColor3 = i == which and PINK or TEXT
+        end
+        if views[which].on_show then views[which].on_show() end
     end
-    sub[1] = button(page, 0, 0, 100, 22, "Calculator", function() show_view(1) end)
-    sub[2] = button(page, 104, 0, 100, 22, "Value list", function() show_view(2) end)
+    -- returns the sub tab's button so a block can show a counter on it
+    local function add_view(name, width, view_frame, on_show)
+        local index = #views + 1
+        local tab_button = button(page, sub_x, 0, width, 22, name, function() show_view(index) end)
+        tab_button.TextSize = 11
+        sub_x = sub_x + width + 2
+        views[index] = { frame = view_frame, on_show = on_show, button = tab_button }
+        view_frame.Visible = false
+        return tab_button
+    end
+    add_view("Trade", 46, calculator, function() show_trade() end)
+    add_view("Values", 50, list_view, function() show_list() end)
     show_view(1)
 
     local source_label = label(page, 290, 0, 138, 22, source)
@@ -9603,6 +9625,7 @@ diag.section("Trading tab", function()
             if not gui.Parent then return end
             if fresh then
                 list, source = fresh, "online " .. info
+                if api.on_fresh then api.on_fresh(list) end
             else
                 warn("[PSX trading] online values not loaded: " .. tostring(info))
             end
@@ -9611,8 +9634,38 @@ diag.section("Trading tab", function()
             if list_view.Visible then show_list() end
         end)
     end
-    button(page, 208, 0, 78, 22, "Refresh", refresh_online)
-    refresh_online()
+    local refresh_button = button(page, 208, 0, 78, 22, "Refresh", refresh_online)
+
+    api.gui, api.page, api.picker_colors = gui, page, { TEXT = TEXT, PINK = PINK, GREEN = GREEN, RED = RED }
+    api.make, api.label, api.button, api.icon, api.clear = make, label, button, icon, clear
+    api.short, api.price, api.value_of, api.key_of, api.title_of = short, price, value_of, key_of, title_of
+    api.add_view, api.show_view, api.library = add_view, show_view, library
+    api.source_label, api.refresh_button, api.refresh_online = source_label, refresh_button, refresh_online
+    api.demand = function(key) return list[key] and list[key].demand end
+    api.listed = function(key) return list[key] ~= nil end
+    -- the same key for a pet from a save as for one picked by name
+    api.pet_key = function(pet)
+        local info = library.Directory.Pets[tostring(pet.id)]
+        local name = info and (info.name or info.displayName)
+        if type(name) ~= "string" then return nil end
+        if info.glitched then name = "Glitched " .. name end
+        local entry = by_name[string.lower(name)]
+        if not entry then return nil end
+        local variant = pet.dm and 4 or pet.r and 3 or pet.g and 2 or 1
+        return key_of(entry, variant), entry, variant, info
+    end
+    api.open_picker = function(title, chosen)
+        picking = chosen
+        picker_title.Text = title
+        picker.Visible = true
+        search.Text = ""
+        show_results()
+    end
+    api.load_offer = function(mine, theirs)
+        sides[1], sides[2] = mine, theirs
+        show_view(1)
+    end
+    hook.trading = api
 
     for _, other in ipairs(others) do
         other.MouseButton1Click:Connect(function()
@@ -9631,6 +9684,515 @@ diag.section("Trading tab", function()
         show_trade()
     end)
     print("[PSX trading] tab added, " .. #pets .. " pets searchable")
+end)
+
+-- Trading tools: inventory worth, player worth, offer finder, price changes, trade advice, hatch value
+-- alert and a live checker for the game's trade window. Read only: nothing here sends a trade.
+diag.section("Trading tools", function()
+    local Players = game:GetService("Players")
+    local HttpService = game:GetService("HttpService")
+    local Player = Players.LocalPlayer
+    local hook = (getgenv and getgenv() or _G).psx_hook
+    local api = hook and hook.trading
+    local PlayerGui = Player:WaitForChild("PlayerGui")
+    if not (api and api.gui and api.gui.Parent) or api.gui:GetAttribute("TradingTools") then return end
+    api.gui:SetAttribute("TradingTools", true)
+
+    local gui, page, library = api.gui, api.page, api.library
+    local make, label, button, icon, clear = api.make, api.label, api.button, api.icon, api.clear
+    local short, price, value_of, key_of, title_of = api.short, api.price, api.value_of, api.key_of, api.title_of
+    local TEXT, PINK = api.picker_colors.TEXT, api.picker_colors.PINK
+    local GREEN, RED = api.picker_colors.GREEN, api.picker_colors.RED
+    local YELLOW = Color3.fromRGB(255, 210, 80)
+
+    local WIN_AT, LOSE_AT = 1.05, 0.95 -- UNCALIBRATED: ratio of received to given, after demand weighting
+    local PER_DEMAND = 0.04 -- UNCALIBRATED: each demand point above or below 5 moves the worth by 4%
+    local OFFER_SIZE, OFFER_OVER, OFFER_STEPS = 6, 0.15, 100000
+    local LAST_FILE = "psx_last_values.json"
+
+    local function view_frame()
+        local item = make("Frame", page, 0, 26, 428, 336)
+        item.BackgroundTransparency = 1
+        return item
+    end
+    local function new_list(parent, y, h)
+        return make("ScrollingFrame", parent, 0, y, 428, h)
+    end
+    local function read_save(owner)
+        local ok, data = pcall(library.Save.Get, owner)
+        if ok and type(data) == "table" and type(data.Pets) == "table" then return data end
+        if owner then
+            -- some versions only return a cached copy unless told to fetch
+            ok, data = pcall(library.Save.Get, owner, false)
+            if ok and type(data) == "table" and type(data.Pets) == "table" then return data end
+        end
+        return nil
+    end
+
+    -- ===== trade advice =====
+    local function weighted(value, demand)
+        if not demand then return value end
+        return value * (1 + PER_DEMAND * (demand - 5))
+    end
+    -- items: { { value, demand } }; returns word, color, reason, or nil when it cannot judge
+    local function judge_values(mine, theirs, mine_extra, theirs_extra)
+        local given, got, raw_given, raw_got = mine_extra or 0, theirs_extra or 0, mine_extra or 0, theirs_extra or 0
+        for _, item in ipairs(mine) do
+            if not item.value then return nil end
+            given, raw_given = given + weighted(item.value, item.demand), raw_given + item.value
+        end
+        for _, item in ipairs(theirs) do
+            if not item.value then return nil end
+            got, raw_got = got + weighted(item.value, item.demand), raw_got + item.value
+        end
+        if raw_given <= 0 or raw_got <= 0 then return nil end
+        local ratio = got / given
+        local word, color = "FAIR", YELLOW
+        if ratio >= WIN_AT then word, color = "WIN", GREEN elseif ratio <= LOSE_AT then word, color = "LOSE", RED end
+        local why = string.format("demand adjusted %+d%%", math.floor((ratio - 1) * 100 + 0.5))
+        return word, color, why, raw_given, raw_got
+    end
+    api.judge_values = judge_values
+    local function as_values(items)
+        local out = {}
+        for i, item in ipairs(items) do
+            local key = key_of(item.entry, item.variant)
+            out[i] = { value = value_of(key), demand = api.demand(key) }
+        end
+        return out
+    end
+    api.judge = function(mine, theirs)
+        if #mine == 0 or #theirs == 0 then return nil end
+        return judge_values(as_values(mine), as_values(theirs))
+    end
+
+    -- ===== inventory worth =====
+    local mine_view = view_frame()
+    local mine_total = label(mine_view, 6, 0, 340, 36, "")
+    local mine_list = new_list(mine_view, 40, 296)
+    -- stacks of priced pets in a save, and how many huge pets have no price
+    local function stacks_of(save)
+        local by_key, stacks, total, count, unpriced = {}, {}, 0, 0, 0
+        for _, pet in pairs(save.Pets) do
+            if type(pet) == "table" and pet.id ~= nil then
+                local key, entry, variant, info = api.pet_key(pet)
+                local value = key and value_of(key)
+                if value then
+                    local stack = by_key[key]
+                    if not stack then
+                        stack = { key = key, entry = entry, variant = variant, value = value, count = 0 }
+                        by_key[key] = stack
+                        table.insert(stacks, stack)
+                    end
+                    stack.count = stack.count + 1
+                    total, count = total + value, count + 1
+                elseif info and info.huge then
+                    unpriced = unpriced + 1
+                end
+            end
+        end
+        table.sort(stacks, function(a, b)
+            if a.value ~= b.value then return a.value > b.value end
+            return a.key < b.key
+        end)
+        return stacks, total, count, unpriced
+    end
+    local function show_mine()
+        clear(mine_list)
+        local save = read_save()
+        if not save then mine_total.Text = "Your save is not readable yet" return end
+        local stacks, total, count, unpriced = stacks_of(save)
+        mine_total.Text = "Inventory worth: " .. short(total) .. "\n" .. count .. " priced pet(s)"
+            .. (unpriced > 0 and (", " .. unpriced .. " huge without a price") or "")
+        for i, stack in ipairs(stacks) do
+            local row = make("Frame", mine_list, 0, (i - 1) * 36, 420, 34)
+            icon(row, 2, 2, 30, stack.entry, stack.variant)
+            label(row, 38, 0, 250, 34, title_of(stack.entry, stack.variant)
+                .. (stack.count > 1 and ("  x" .. stack.count) or ""))
+            label(row, 292, 0, 60, 34, short(stack.value))
+            label(row, 356, 0, 60, 34, short(stack.value * stack.count), GREEN)
+        end
+        mine_list.CanvasSize = UDim2.fromOffset(0, #stacks * 36)
+    end
+    button(mine_view, 350, 6, 78, 24, "Update", show_mine)
+    api.add_view("Mine", 40, mine_view, show_mine)
+
+    -- ===== player worth =====
+    local players_view = view_frame()
+    local players_note = label(players_view, 6, 0, 340, 36, "Press Scan to value everyone in this server")
+    local players_list = new_list(players_view, 40, 296)
+    local scanning = false
+    local function equipped_of(owner)
+        local pets = {}
+        local folder = library.Things:FindFirstChild("Pets")
+        for _, model in ipairs(folder and folder:GetChildren() or {}) do
+            local ok, pet, holder = pcall(library.PetCmds.Get, model.Name)
+            if ok and type(pet) == "table" and holder == owner then table.insert(pets, pet) end
+        end
+        return { Pets = pets }
+    end
+    local function scan()
+        if scanning then return end
+        scanning = true
+        task.spawn(function()
+            local ok, err = pcall(function()
+                local results = {}
+                for _, other in ipairs(Players:GetPlayers()) do
+                    if not gui.Parent then return end
+                    if other ~= Player then
+                        players_note.Text = "Reading " .. other.Name .. "..."
+                        local save = read_save(other)
+                        local partial = save == nil
+                        local stacks, total, count = stacks_of(save or equipped_of(other))
+                        table.insert(results, { name = other.Name, total = total, count = count,
+                            best = stacks[1], partial = partial })
+                    end
+                end
+                table.sort(results, function(a, b) return a.total > b.total end)
+                clear(players_list)
+                for i, result in ipairs(results) do
+                    local row = make("Frame", players_list, 0, (i - 1) * 40, 420, 38)
+                    if result.best then icon(row, 2, 4, 30, result.best.entry, result.best.variant) end
+                    label(row, 38, 0, 270, 19, result.name .. (result.partial and " (equipped only)" or ""))
+                    local best = result.best
+                        and ("best: " .. title_of(result.best.entry, result.best.variant)) or "no priced pets"
+                    label(row, 38, 19, 270, 18, best).TextSize = 11
+                    label(row, 312, 0, 104, 38, short(result.total) .. " (" .. result.count .. ")", GREEN)
+                end
+                players_list.CanvasSize = UDim2.fromOffset(0, #results * 40)
+                players_note.Text = #results .. " player(s), richest first"
+            end)
+            scanning = false
+            if not ok then
+                players_note.Text = "Scan failed, see console"
+                warn("[PSX trading] player scan: " .. tostring(err))
+            end
+        end)
+    end
+    button(players_view, 350, 6, 78, 24, "Scan", scan)
+    api.add_view("Players", 58, players_view)
+
+    -- ===== best offer finder =====
+    local offers_view = view_frame()
+    local wanted = nil
+    local offers_note = label(offers_view, 6, 0, 340, 36, "Choose the pet you want")
+    local offers_list = new_list(offers_view, 40, 296)
+    -- pets: sorted by value, highest first. Returns up to 3 sets worth target .. target * (1 + OFFER_OVER)
+    local function find_offers(pets, target)
+        local found, steps, chosen = {}, 0, {}
+        local limit = target * (1 + OFFER_OVER)
+        local function keep(sum)
+            local set = {}
+            for i, pet in ipairs(chosen) do set[i] = pet end
+            table.insert(found, { pets = set, total = sum })
+            table.sort(found, function(a, b)
+                if a.total ~= b.total then return a.total < b.total end
+                return #a.pets < #b.pets
+            end)
+            found[4] = nil
+        end
+        local function walk(start, sum)
+            local previous = nil
+            for i = start, #pets do
+                local pet = pets[i]
+                steps = steps + 1
+                if steps > OFFER_STEPS then return end
+                -- everything after this is no larger, so the target is already out of reach
+                if sum + pet.value * (OFFER_SIZE - #chosen) < target then return end
+                if pet.key ~= previous and sum + pet.value <= limit then
+                    previous = pet.key
+                    table.insert(chosen, pet)
+                    if sum + pet.value >= target then keep(sum + pet.value)
+                    elseif #chosen < OFFER_SIZE then walk(i + 1, sum + pet.value) end
+                    table.remove(chosen)
+                end
+            end
+        end
+        if target > 0 then walk(1, 0) end
+        return found
+    end
+    api.find_offers = find_offers
+    local function show_offers()
+        clear(offers_list)
+        if not wanted then return end
+        local key = key_of(wanted.entry, wanted.variant)
+        local target = value_of(key)
+        local title = title_of(wanted.entry, wanted.variant)
+        if not target then offers_note.Text = title .. " has no price (" .. price(key) .. ")" return end
+        local save = read_save()
+        if not save then offers_note.Text = "Your save is not readable yet" return end
+        local pets = {}
+        for _, pet in pairs(save.Pets) do
+            if type(pet) == "table" and pet.id ~= nil and not pet.l then
+                local own_key, entry, variant, info = api.pet_key(pet)
+                local value = own_key and value_of(own_key)
+                if value and value > 0 and info.tradeable ~= false and own_key ~= key then
+                    table.insert(pets, { key = own_key, entry = entry, variant = variant, value = value })
+                end
+            end
+        end
+        table.sort(pets, function(a, b)
+            if a.value ~= b.value then return a.value > b.value end
+            return a.key < b.key
+        end)
+        local offers = find_offers(pets, target)
+        offers_note.Text = title .. " = " .. short(target) .. "\n"
+            .. (#offers > 0 and "Tap an offer to open it in Trade"
+                or "No set of your pets comes within 15% above it")
+        for i, offer in ipairs(offers) do
+            local row = button(offers_list, 0, (i - 1) * 96, 420, 92, "", function()
+                local mine = {}
+                for j, pet in ipairs(offer.pets) do mine[j] = { entry = pet.entry, variant = pet.variant } end
+                api.load_offer(mine, { { entry = wanted.entry, variant = wanted.variant } })
+            end)
+            label(row, 6, 0, 408, 18, "Total " .. short(offer.total) .. "  (+" .. short(offer.total - target) .. ")",
+                GREEN)
+            local names = {}
+            for j, pet in ipairs(offer.pets) do
+                icon(row, 6 + (j - 1) * 38, 20, 34, pet.entry, pet.variant)
+                names[j] = title_of(pet.entry, pet.variant)
+            end
+            label(row, 6, 56, 408, 34, table.concat(names, ", ")).TextSize = 11
+        end
+        offers_list.CanvasSize = UDim2.fromOffset(0, #offers * 96)
+    end
+    button(offers_view, 350, 6, 78, 24, "+ Pet", function()
+        api.open_picker("Pet you want", function(entry, variant)
+            wanted = { entry = entry, variant = variant }
+            show_offers()
+        end)
+    end)
+    api.add_view("Offers", 50, offers_view, show_offers)
+
+    -- ===== live trade checker =====
+    local live_view = view_frame()
+    local live_note = label(live_view, 6, 0, 416, 56, "No trade open")
+    local live_list = new_list(live_view, 60, 276)
+    local overlay = Instance.new("ScreenGui")
+    overlay.Name, overlay.ResetOnSpawn, overlay.DisplayOrder = "PSXLive", false, 96
+    local banner = make("TextLabel", overlay, 0, 0, 360, 46, "")
+    banner.Position, banner.Visible = UDim2.new(0.5, -180, 0, 4), false
+    overlay.Parent = PlayerGui
+
+    local function path(root, ...)
+        for i = 1, select("#", ...) do
+            root = root and root:FindFirstChild((select(i, ...)))
+        end
+        return root
+    end
+    local function digits(text)
+        return tonumber((string.gsub(tostring(text or ""), "[^%d]", ""))) or 0
+    end
+    -- reads the game's own trade window; nil when no trade is open
+    local function read_trade()
+        local trading = PlayerGui:FindFirstChild("Trading")
+        local trade = trading and trading.Enabled and path(trading, "Frame", "Trade")
+        if not (trade and trade.Visible) then return nil end
+        local mine_box, theirs_box = path(trade, "Client", "Pets"), path(trade, "Player", "Pets")
+        if not (mine_box and theirs_box) then return nil end
+        local result = { {}, {}, extra = { 0, 0 }, signature = "" }
+        for side, box in ipairs({ mine_box, theirs_box }) do
+            for _, child in ipairs(box:GetChildren()) do
+                if child:IsA("GuiButton") then
+                    -- your side lists your whole inventory; the offered ones carry a tick
+                    local tick = child:FindFirstChild("Equipped")
+                    if side == 2 or (tick and tick.Visible) then
+                        local ok, pet = pcall(library.PetCmds.Get, child.Name)
+                        local item = { name = "unreadable pet" }
+                        if ok and type(pet) == "table" then
+                            local key, entry, variant = api.pet_key(pet)
+                            if key then
+                                item = { name = title_of(entry, variant), entry = entry, variant = variant,
+                                    value = value_of(key), demand = api.demand(key), key = key }
+                            end
+                        end
+                        table.insert(result[side], item)
+                        result.signature = result.signature .. side .. child.Name .. ":" .. tostring(item.value) .. ";"
+                    end
+                end
+            end
+        end
+        local mine_diamonds = path(trade, "Client", "Diamonds", "Input")
+        local their_diamonds = path(trade, "Player", "Diamonds", "Amount")
+        result.extra[1] = mine_diamonds and digits(mine_diamonds.PlaceholderText) or 0
+        result.extra[2] = their_diamonds and digits(their_diamonds.Text) or 0
+        result.signature = result.signature .. result.extra[1] .. "/" .. result.extra[2]
+        return result
+    end
+    local shown_signature = nil
+    local live_on = true
+    local function update_live()
+        local trade = read_trade()
+        if not trade then
+            banner.Visible = false
+            if shown_signature ~= "" then
+                shown_signature = ""
+                clear(live_list)
+                live_note.Text = "No trade open. This fills in by itself when you trade"
+                live_note.TextColor3 = TEXT
+            end
+            return
+        end
+        banner.Visible = live_on
+        if trade.signature == shown_signature then return end
+        shown_signature = trade.signature
+        clear(live_list)
+        local totals, missing, y = { trade.extra[1], trade.extra[2] }, 0, 0
+        for side, head in ipairs({ "You give", "You get" }) do
+            label(live_list, 6, y, 408, 18, head .. (trade.extra[side] > 0
+                and ("  + " .. short(trade.extra[side]) .. " diamonds") or ""), PINK)
+            y = y + 20
+            for _, item in ipairs(trade[side]) do
+                local row = make("Frame", live_list, 0, y, 420, 34)
+                if item.entry then icon(row, 2, 2, 30, item.entry, item.variant) end
+                label(row, 38, 0, 290, 34, item.name)
+                label(row, 334, 0, 80, 34, item.key and price(item.key) or "?", item.value and GREEN or RED)
+                if item.value then totals[side] = totals[side] + item.value else missing = missing + 1 end
+                y = y + 36
+            end
+        end
+        live_list.CanvasSize = UDim2.fromOffset(0, y)
+        local line = "You " .. short(totals[1]) .. "  |  Them " .. short(totals[2])
+        local word, color, why = judge_values(trade[1], trade[2], trade.extra[1], trade.extra[2])
+        local verdict = word and (word .. " (" .. why .. ")")
+            or (missing > 0 and (missing .. " pet(s) without a price, cannot judge") or "Waiting for both sides")
+        live_note.Text, live_note.TextColor3 = line .. "\n" .. verdict, color or TEXT
+        banner.Text, banner.TextColor3 = line .. "\n" .. verdict, color or TEXT
+    end
+    api.update_live = update_live
+    api.add_view("Live", 38, live_view, function() shown_signature = nil update_live() end)
+
+    -- ===== price changes and alert switches =====
+    local changes_view = view_frame()
+    local alert_on, discord_on = true, true
+    api.source_label.Parent, api.refresh_button.Parent = changes_view, changes_view
+    api.source_label.Position, api.source_label.Size = UDim2.fromOffset(88, 0), UDim2.fromOffset(340, 22)
+    api.refresh_button.Position = UDim2.fromOffset(0, 0)
+    local function toggle(x, w, text, get, set)
+        local item
+        item = button(changes_view, x, 26, w, 22, "", function()
+            set(not get())
+            item.Text = text .. (get() and ": ON" or ": OFF")
+        end)
+        item.TextSize = 11
+        item.Text = text .. ": ON"
+    end
+    toggle(0, 140, "Hatch alert", function() return alert_on end, function(on) alert_on = on end)
+    toggle(144, 140, "Discord", function() return discord_on end, function(on) discord_on = on end)
+    toggle(288, 140, "Trade banner", function() return live_on end, function(on)
+        live_on = on
+        if not on then banner.Visible = false end
+        shown_signature = nil
+    end)
+    local changes_note = label(changes_view, 6, 52, 416, 18, "No price changes seen yet")
+    local changes_list = new_list(changes_view, 72, 264)
+    local changes, changes_button = {}, nil
+
+    local function show_changes()
+        clear(changes_list)
+        local keys = {}
+        for key in pairs(changes) do table.insert(keys, key) end
+        table.sort(keys)
+        for i, key in ipairs(keys) do
+            local change = changes[key]
+            local old, new = change.old, change.new
+            local color = YELLOW
+            if type(old) == "number" and type(new) == "number" then color = new > old and GREEN or RED end
+            local function text(value) return type(value) == "number" and short(value) or tostring(value or "new") end
+            label(changes_list, 6, (i - 1) * 20, 290, 20, key)
+            label(changes_list, 300, (i - 1) * 20, 120, 20, text(old) .. " > " .. text(new), color)
+        end
+        changes_list.CanvasSize = UDim2.fromOffset(0, #keys * 20)
+        changes_note.Text = #keys > 0 and (#keys .. " price change(s)") or "No price changes seen yet"
+        if changes_button then changes_button.Text = #keys > 0 and ("Changes (" .. #keys .. ")") or "Changes" end
+    end
+    changes_button = api.add_view("Changes", 86, changes_view, show_changes)
+
+    -- compares a fresh online list with the one saved last time
+    api.on_fresh = function(list)
+        local previous = nil
+        if isfile and readfile then
+            local ok, data = pcall(function()
+                return isfile(LAST_FILE) and HttpService:JSONDecode(readfile(LAST_FILE)) or nil
+            end)
+            if ok and type(data) == "table" then previous = data end
+        end
+        local now = {}
+        for key, entry in pairs(list) do now[key] = entry.value end
+        if previous then
+            for key, value in pairs(now) do
+                if previous[key] ~= value then
+                    local first = changes[key] and changes[key].old
+                    if first == nil then first = previous[key] end
+                    changes[key] = { old = first, new = value }
+                end
+            end
+        end
+        if writefile then pcall(function() writefile(LAST_FILE, HttpService:JSONEncode(now)) end) end
+        show_changes()
+    end
+
+    -- ===== hatch alert with value =====
+    local popup_gui = Instance.new("ScreenGui")
+    popup_gui.Name, popup_gui.ResetOnSpawn, popup_gui.DisplayOrder = "PSXValueAlert", false, 97
+    local popup = make("TextLabel", popup_gui, 0, 0, 360, 60, "")
+    popup.Position, popup.Visible, popup.TextColor3 = UDim2.new(0.5, -180, 0, 56), false, GREEN
+    popup_gui.Parent = PlayerGui
+    local popup_count = 0
+    local function on_hatch(pets)
+        if not alert_on or type(pets) ~= "table" then return end
+        local lines = {}
+        for _, pet in pairs(pets) do
+            if type(pet) == "table" and pet.id ~= nil then
+                local key, entry, variant, info = api.pet_key(pet)
+                if key and (api.listed(key) or info.huge) and #lines < 3 then
+                    local demand = api.demand(key)
+                    table.insert(lines, title_of(entry, variant) .. ": " .. price(key)
+                        .. (demand and (" (demand " .. demand .. "/10)") or ""))
+                end
+            end
+        end
+        if #lines == 0 then return end
+        popup_count = popup_count + 1
+        local mine = popup_count
+        popup.Text, popup.Visible = "Hatched!\n" .. table.concat(lines, "\n"), true
+        task.delay(8, function() if mine == popup_count then popup.Visible = false end end)
+        if discord_on and hook.send_webhook then
+            hook.send_webhook(Player.Name .. " hatched " .. table.concat(lines, ", "), function(result)
+                print("[PSX trading] Discord: " .. tostring(result))
+            end)
+        end
+    end
+
+    local ok, connection = pcall(function()
+        return library.Network.Fired("Open Egg"):Connect(function(_, pets)
+            local fine, err = pcall(on_hatch, pets)
+            if not fine then warn("[PSX trading] hatch alert: " .. tostring(err)) end
+        end)
+    end)
+    if not ok then warn("[PSX trading] hatch events unavailable: " .. tostring(connection)) end
+
+    local alive = true
+    gui.Destroying:Connect(function()
+        alive = false
+        if ok then connection:Disconnect() end
+        overlay:Destroy()
+        popup_gui:Destroy()
+    end)
+    task.spawn(function()
+        local warned = false
+        while alive and gui.Parent do
+            local fine, err = pcall(update_live)
+            if not fine and not warned then
+                warned = true
+                warn("[PSX trading] live checker: " .. tostring(err))
+            end
+            task.wait(0.5)
+        end
+    end)
+
+    api.refresh_online()
+    print("[PSX trading] tools added")
 end)
 
 -- Sidebar layout: every tab visible in one grouped list, with a heading over each page.
