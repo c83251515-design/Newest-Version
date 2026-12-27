@@ -9130,6 +9130,509 @@ diag.section("Extra features", function()
     print("[PSX plus] features built")
 end)
 
+-- Trading tab: value list, pet picker with icons and a two-sided trade calculator. Read only: it never trades.
+-- Keep before the Sidebar block, which lays this tab out with the others.
+diag.section("Trading tab", function()
+    local Player = game:GetService("Players").LocalPlayer
+    local HttpService = game:GetService("HttpService")
+    local gui = Player:WaitForChild("PlayerGui"):WaitForChild("PSXHatch", 10)
+    local frame = gui and gui:FindFirstChildOfClass("Frame")
+    local body = frame and frame:FindFirstChildOfClass("Frame")
+    local hook = (getgenv and getgenv() or _G).psx_hook
+    if not (body and hook and gui:GetAttribute("Skinned")) or gui:GetAttribute("Trading") then return end
+    gui:SetAttribute("Trading", true)
+    local library = require(game:GetService("ReplicatedStorage"):WaitForChild("Framework"):WaitForChild("Library"))
+
+    local VALUES_FILE = "psx_values.json" -- your own values override the list: { "golden huge cat": 2.5e10 }
+    local ONLINE_URL = "https://raw.githubusercontent.com/c83251515-design/Newest-Version/refs/heads/main/values.json"
+    local ONLINE_MAX = 3000 -- entries accepted from the online file
+    local SHOWN_MAX, SIDE_MAX = 60, 30
+    local B, M = 1e9, 1e6
+    -- built-in copy of the value list (read from the user's screenshots, 2026-12-27); the online file replaces it
+    local BUILTIN = {
+        ["huge 404 demon"] = { value = 600000000, demand = 8 },
+        ["golden huge 404 demon"] = { value = 2500000000, demand = 8 },
+        ["rainbow huge 404 demon"] = { value = 14000000000, demand = 8 },
+        ["huge axolotl"] = { value = 5500000000, demand = 8 },
+        ["golden huge axolotl"] = { value = 9500000000, demand = 8 },
+        ["rainbow huge axolotl"] = { value = "O/C", demand = 10 },
+        ["huge capybara"] = { value = 450000000, demand = 8 },
+        ["golden huge capybara"] = { value = 2250000000, demand = 8 },
+        ["rainbow huge capybara"] = { value = 10000000000, demand = 8 },
+        ["huge cat"] = { value = 16000000000, demand = 10, trend = "rising" },
+        ["rainbow huge cat"] = { value = "O/C" },
+        ["huge crystal dog"] = { value = 4000000000, demand = 9 },
+        ["huge cupcake"] = { value = 150000000, demand = 8 },
+        ["golden huge cupcake"] = { value = "O/C" },
+        ["rainbow huge cupcake"] = { value = "O/C" },
+        ["huge cyborg capybara"] = { value = 1500000000, demand = 8 },
+        ["golden huge cyborg capybara"] = { value = 6000000000, demand = 8 },
+        ["rainbow huge cyborg capybara"] = { value = 35000000000, demand = 9 },
+        ["huge cyborg cat"] = { value = 5000000000, demand = 7 },
+        ["golden huge cyborg cat"] = { value = 10000000000, demand = 8 },
+        ["rainbow huge cyborg cat"] = { value = "O/C", demand = 10 },
+        ["huge dog"] = { value = 4000000000, demand = 8 },
+        ["golden huge dog"] = { value = 9000000000, demand = 10 },
+        ["rainbow huge dog"] = { value = "O/C", demand = 10 },
+        ["huge dragon"] = { value = 4000000000, demand = 8 },
+        ["golden huge dragon"] = { value = 9000000000, demand = 10 },
+        ["rainbow huge dragon"] = { value = "O/C", demand = 10 },
+        ["huge easter cat"] = { value = 450000000, demand = 7 },
+        ["golden huge easter cat"] = { value = 2000000000, demand = 7 },
+        ["rainbow huge easter cat"] = { value = 12000000000, demand = 7 },
+        ["huge festive cat"] = { value = 2000000000, demand = 7 },
+        ["golden huge festive cat"] = { value = 3750000000, demand = 7 },
+        ["rainbow huge festive cat"] = { value = 11000000000, demand = 9 },
+        ["huge floppa"] = { value = 300000000, demand = 7 },
+        ["golden huge floppa"] = { value = 3000000000, demand = 9 },
+        ["rainbow huge floppa"] = { value = 12500000000, demand = 9 },
+        ["huge forest wyvern"] = { value = 5000000000, demand = 9, trend = "rising" },
+        ["golden huge forest wyvern"] = { value = "O/C", demand = 10 },
+        ["huge gargoyle dragon"] = { value = 5000000000, demand = 9 },
+        ["golden huge gargoyle dragon"] = { value = 25000000000, demand = 9 },
+        ["rainbow huge gargoyle dragon"] = { value = "O/C", demand = 10 },
+        ["huge hacked cat"] = { value = 850000000, demand = 9 },
+        ["golden huge hacked cat"] = { value = 2500000000, demand = 7 },
+        ["rainbow huge hacked cat"] = { value = 11000000000, demand = 9 },
+        ["huge hell rock"] = { value = 35000000, demand = 10 },
+        ["golden huge hell rock"] = { value = 50000000, demand = 10 },
+        ["rainbow huge hell rock"] = { value = 350000000, demand = 10 },
+        ["huge lucky cat"] = { value = 7000000000, demand = 8 },
+        ["golden huge lucky cat"] = { value = "O/C", demand = 9 },
+        ["huge mosaic corgi"] = { value = 3500000000, demand = 9 },
+        ["huge mosaic griffin"] = { value = 3500000000, demand = 9 },
+        ["huge nightfall pegasus"] = { value = 8000000000, demand = 9 },
+        ["huge nightfall wolf"] = { value = 6000000000, demand = 9 },
+        ["huge party cat"] = { value = 2500000000, demand = 8 },
+        ["golden huge pegasus"] = { value = "O/C" },
+        ["huge pixel cat"] = { value = 1250000000, demand = 8 },
+        ["golden huge pixel cat"] = { value = 2750000000, demand = 7 },
+        ["rainbow huge pixel cat"] = { value = 14000000000, demand = 7 },
+        ["huge pixel dragon"] = { value = 4000000000, demand = 7 },
+        ["golden huge pixel dragon"] = { value = 9000000000, demand = 8 },
+        ["rainbow huge pixel dragon"] = { value = "O/C" },
+        ["huge pony"] = { value = 3500000000, demand = 8 },
+        ["golden huge pony"] = { value = 10500000000, demand = 8 },
+        ["rainbow huge pony"] = { value = "O/C" },
+        ["huge pumpkin cat"] = { value = 2000000000, demand = 6, trend = "dropping" },
+        ["golden huge pumpkin cat"] = { value = 4500000000, demand = 6 },
+        ["rainbow huge pumpkin cat"] = { value = 20000000000, demand = 7 },
+        ["huge rainbow unicorn"] = { value = 7000000000, demand = 9 },
+        ["golden huge rainbow unicorn"] = { value = 18500000000, demand = 9 },
+        ["rainbow huge rainbow unicorn"] = { value = "O/C" },
+        ["huge santa paws"] = { value = 12000000000, demand = 9 },
+        ["golden huge santa paws"] = { value = 23000000000, demand = 8 },
+        ["rainbow huge santa paws"] = { value = "O/C", demand = 10 },
+        ["huge sleipnir"] = { value = 450000000, demand = 7 },
+        ["golden huge sleipnir"] = { value = 6250000000, demand = 8 },
+        ["rainbow huge sleipnir"] = { value = "O/C" },
+        ["huge storm agony"] = { value = 8000000000, demand = 9, trend = "rising" },
+        ["golden huge storm agony"] = { value = 22000000000, demand = 9, trend = "rising" },
+        ["rainbow huge storm agony"] = { value = "O/C" },
+        ["huge super corgi"] = { value = 6000000000, demand = 8 },
+        ["golden huge super corgi"] = { value = 15000000000, demand = 9 },
+        ["rainbow huge super corgi"] = { value = "O/C" },
+        ["huge tiedye cat"] = { value = 3000000000, demand = 8 },
+        ["huge tiedye corgi"] = { value = 3000000000, demand = 8 },
+        ["glitched huge pumpkin cat"] = { value = 10000000000, demand = 7 },
+        ["golden glitched huge pumpkin cat"] = { value = "O/C" },
+    }
+    local VARIANTS = { { "Normal", "" }, { "Golden", "golden " }, { "Rainbow", "rainbow " },
+        { "Dark M.", "dark matter " } }
+
+    local list, source = BUILTIN, "built-in list"
+    local function number_of(entry)
+        local value = entry and entry.value
+        if type(value) == "number" and value >= 0 and value < math.huge then return value end
+        return nil
+    end
+    hook.builtin_value = function(name) return number_of(list[string.lower(name)]) end
+
+    -- returns a clean copy of the downloaded list, or nil and the reason
+    local function parse_online(text)
+        local ok, data = pcall(HttpService.JSONDecode, HttpService, text)
+        if not ok or type(data) ~= "table" or type(data.pets) ~= "table" then return nil, "bad file" end
+        local clean, count = {}, 0
+        for name, entry in pairs(data.pets) do
+            if type(name) == "string" and type(entry) == "table"
+                and (entry.value == "O/C" or number_of(entry)) then
+                local demand = type(entry.demand) == "number" and entry.demand >= 0 and entry.demand <= 10
+                    and entry.demand or nil
+                local trend = (entry.trend == "rising" or entry.trend == "dropping") and entry.trend or nil
+                clean[string.lower(name)] = { value = entry.value, demand = demand, trend = trend }
+                count = count + 1
+                if count >= ONLINE_MAX then break end
+            end
+        end
+        if count == 0 then return nil, "empty list" end
+        local updated = type(data.updated) == "string" and string.sub(data.updated, 1, 10) or "?"
+        return clean, updated
+    end
+
+    local own = {}
+    local function load_own()
+        own = {}
+        if not (isfile and readfile) then return end
+        local ok, data = pcall(function()
+            return isfile(VALUES_FILE) and HttpService:JSONDecode(readfile(VALUES_FILE)) or {}
+        end)
+        if ok and type(data) == "table" then own = data end
+    end
+    local function value_of(key)
+        local value = own[key]
+        if type(value) ~= "number" or value ~= value or value < 0 or value == math.huge then
+            value = number_of(list[key])
+        end
+        return value
+    end
+    local function short(value)
+        if not value then return "N/A" end
+        local unit, suffix = 1, ""
+        if value >= B then unit, suffix = B, "B" elseif value >= M then unit, suffix = M, "M"
+        elseif value >= 1000 then unit, suffix = 1000, "K" end
+        local text = string.format("%.2f", value / unit)
+        text = string.gsub(string.gsub(text, "0+$", ""), "%.$", "")
+        return text .. suffix
+    end
+
+    -- ===== pets from the game's own directory =====
+    -- several entries can share a name (glitched copies): keep the visible one with the lowest id
+    local pets, by_name = {}, {}
+    local function index_pets()
+        local ids = {}
+        for id in pairs(library.Directory.Pets) do table.insert(ids, id) end
+        table.sort(ids, function(a, b) return (tonumber(a) or math.huge) < (tonumber(b) or math.huge) end)
+        for _, id in ipairs(ids) do
+            local info = library.Directory.Pets[id]
+            local name = type(info) == "table" and (info.name or info.displayName)
+            if type(name) == "string" then
+                if info.glitched then name = "Glitched " .. name end
+                local key = string.lower(name)
+                local hidden = info.hidden and not info.glitched
+                local entry = by_name[key]
+                if not entry then
+                    entry = { name = name, key = key, info = info, hidden = hidden }
+                    by_name[key] = entry
+                    table.insert(pets, entry)
+                elseif entry.hidden and not hidden then
+                    entry.info, entry.hidden = info, hidden
+                end
+            end
+        end
+        table.sort(pets, function(a, b) return a.key < b.key end)
+    end
+    index_pets()
+
+    -- ===== widgets =====
+    local WINDOW, SECTION = Color3.fromRGB(16, 16, 18), Color3.fromRGB(23, 23, 26)
+    local CONTROL, LINE = Color3.fromRGB(33, 33, 37), Color3.fromRGB(52, 52, 58)
+    local TEXT, PINK = Color3.fromRGB(215, 215, 220), Color3.fromRGB(255, 40, 110)
+    local GREEN, RED = Color3.fromRGB(80, 220, 120), Color3.fromRGB(255, 80, 80)
+
+    local function make(class, parent, x, y, w, h, text)
+        local item = Instance.new(class)
+        item.Position, item.Size = UDim2.fromOffset(x, y), UDim2.fromOffset(w, h)
+        item.BackgroundColor3, item.BorderSizePixel = CONTROL, 0
+        if class == "TextButton" or class == "TextLabel" or class == "TextBox" then
+            item.Font, item.TextSize, item.TextColor3 = Enum.Font.Code, 12, TEXT
+            item.TextWrapped, item.Text = true, text or ""
+        end
+        if class == "TextBox" then item.ClearTextOnFocus = false end
+        if class == "ScrollingFrame" then
+            item.ScrollBarThickness, item.CanvasSize, item.BackgroundColor3 = 4, UDim2.new(), SECTION
+        end
+        item.Parent = parent
+        return item
+    end
+    local function label(parent, x, y, w, h, text, color)
+        local item = make("TextLabel", parent, x, y, w, h, text)
+        item.BackgroundTransparency = 1
+        item.TextXAlignment = Enum.TextXAlignment.Left
+        if color then item.TextColor3 = color end
+        return item
+    end
+    local function button(parent, x, y, w, h, text, click)
+        local item = make("TextButton", parent, x, y, w, h, text)
+        item.MouseButton1Click:Connect(function() click(item) end)
+        return item
+    end
+    local function icon(parent, x, y, size, entry, variant)
+        local image = make("ImageLabel", parent, x, y, size, size)
+        image.BackgroundTransparency = 1
+        local info = entry.info
+        local picture = info.thumbnail
+        local special = (variant == 2 and info.goldenThumbnail) or (variant == 4 and info.darkMatterThumbnail)
+        -- some entries hold an empty asset string
+        local has_special = type(special) == "string" and string.match(special, "%d") ~= nil
+        if has_special then picture = special end
+        image.Image = tostring(picture or "")
+        local colors
+        if variant == 3 then
+            colors = { Color3.fromRGB(255, 80, 80), Color3.fromRGB(80, 255, 120), Color3.fromRGB(90, 140, 255) }
+        elseif variant == 2 and not has_special then
+            colors = { Color3.fromRGB(255, 225, 90), Color3.fromRGB(255, 200, 40), Color3.fromRGB(255, 170, 20) }
+        end
+        if colors then
+            local gradient = Instance.new("UIGradient")
+            gradient.Color = ColorSequence.new({ ColorSequenceKeypoint.new(0, colors[1]),
+                ColorSequenceKeypoint.new(0.5, colors[2]), ColorSequenceKeypoint.new(1, colors[3]) })
+            gradient.Parent = image
+        end
+        return image
+    end
+    local function clear(parent)
+        for _, child in ipairs(parent:GetChildren()) do child:Destroy() end
+    end
+    local function title_of(entry, variant)
+        local prefix = variant == 2 and "Golden " or variant == 3 and "Rainbow " or variant == 4 and "Dark Matter " or ""
+        return prefix .. entry.name
+    end
+    local function key_of(entry, variant) return VARIANTS[variant][2] .. entry.key end
+    local function price(key) -- text for one pet: a number, O/C or N/A
+        local value = value_of(key)
+        if value then return short(value), GREEN end
+        local entry = list[key]
+        if entry and entry.value == "O/C" then return "O/C", PINK end
+        return "N/A", RED
+    end
+
+    -- ===== page =====
+    local others = {}
+    for _, child in ipairs(body:GetChildren()) do
+        if child:IsA("TextButton") then table.insert(others, child) end
+    end
+    local tab = make("TextButton", body, 0, 0, 60, 22, "Trading")
+    tab.BackgroundTransparency = 1
+    local page = make("Frame", body, 6, 28, 428, 362)
+    page.BackgroundColor3 = WINDOW
+    page.Visible = false
+
+    local calculator = make("Frame", page, 0, 26, 428, 336)
+    calculator.BackgroundTransparency = 1
+    local list_view = make("Frame", page, 0, 26, 428, 336)
+    list_view.BackgroundTransparency = 1
+    local picker = make("Frame", page, 0, 0, 428, 362)
+    picker.BackgroundColor3, picker.Active, picker.ZIndex = WINDOW, true, 6
+    picker.Visible = false
+
+    local sides = { {}, {} }
+    local lists, totals = {}, {}
+    local verdict, show_list
+    local show_trade
+
+    local function side_total(side)
+        local sum, missing = 0, 0
+        for _, item in ipairs(sides[side]) do
+            local value = value_of(key_of(item.entry, item.variant))
+            if value then sum = sum + value else missing = missing + 1 end
+        end
+        return sum, missing
+    end
+    show_trade = function()
+        for side = 1, 2 do
+            local list = lists[side]
+            clear(list)
+            for i, item in ipairs(sides[side]) do
+                local row = make("Frame", list, 0, (i - 1) * 36, 199, 34)
+                icon(row, 2, 2, 30, item.entry, item.variant)
+                label(row, 36, 1, 140, 18, title_of(item.entry, item.variant)).TextSize = 11
+                label(row, 36, 18, 140, 15, price(key_of(item.entry, item.variant)))
+                button(row, 178, 7, 18, 20, "x", function()
+                    table.remove(sides[side], i)
+                    show_trade()
+                end)
+            end
+            list.CanvasSize = UDim2.fromOffset(0, #sides[side] * 36)
+            local sum, missing = side_total(side)
+            totals[side].Text = "Total: " .. short(sum) .. (missing > 0 and ("  +" .. missing .. " no price") or "")
+        end
+        local mine, missing_mine = side_total(1)
+        local theirs, missing_theirs = side_total(2)
+        verdict.TextColor3 = TEXT
+        if #sides[1] == 0 and #sides[2] == 0 then
+            verdict.Text = "Press + on a side to add pets"
+        elseif missing_mine + missing_theirs > 0 then
+            verdict.Text = "Incomplete: " .. (missing_mine + missing_theirs) .. " pet(s) have no price (N/A or O/C)"
+        elseif theirs >= mine then
+            verdict.Text = "You gain " .. short(theirs - mine)
+            verdict.TextColor3 = GREEN
+        else
+            verdict.Text = "You lose " .. short(mine - theirs)
+            verdict.TextColor3 = RED
+        end
+    end
+
+    -- ===== picker =====
+    local picking, variant = 1, 1
+    local picker_title = label(picker, 6, 2, 340, 20, "", PINK)
+    button(picker, 362, 2, 66, 20, "Close", function() picker.Visible = false end)
+    local search = make("TextBox", picker, 0, 26, 428, 24)
+    search.PlaceholderText = "Search pet..."
+    local variant_buttons = {}
+    local results = make("ScrollingFrame", picker, 0, 80, 428, 266)
+    local found = label(picker, 6, 346, 416, 15, "")
+    local function show_results()
+        clear(results)
+        local words = string.lower(search.Text)
+        local matches = {}
+        for _, entry in ipairs(pets) do
+            -- with an empty box only listed pets show, so the picker opens on something useful
+            local match
+            if words == "" then match = list[key_of(entry, variant)] ~= nil
+            else match = string.find(entry.key, words, 1, true) ~= nil end
+            if match and not (words == "" and entry.hidden) then table.insert(matches, entry) end
+        end
+        for i = 1, math.min(#matches, SHOWN_MAX) do
+            local entry = matches[i]
+            local row = button(results, 0, (i - 1) * 36, 420, 34, "", function()
+                if #sides[picking] < SIDE_MAX then
+                    table.insert(sides[picking], { entry = entry, variant = variant })
+                end
+                picker.Visible = false
+                show_trade()
+            end)
+            icon(row, 2, 2, 30, entry, variant)
+            label(row, 38, 0, 290, 34, title_of(entry, variant))
+            label(row, 334, 0, 80, 34, price(key_of(entry, variant)))
+        end
+        results.CanvasSize = UDim2.fromOffset(0, math.min(#matches, SHOWN_MAX) * 36)
+        results.CanvasPosition = Vector2.new()
+        found.Text = #matches > SHOWN_MAX and ("Showing " .. SHOWN_MAX .. " of " .. #matches .. ", type more")
+            or (#matches == 0 and "No pet found" or (#matches .. " pet(s)"))
+    end
+    for i, item in ipairs(VARIANTS) do
+        variant_buttons[i] = button(picker, (i - 1) * 108, 54, 104, 22, item[1], function()
+            variant = i
+            for j, other in ipairs(variant_buttons) do other.BackgroundColor3 = j == i and PINK or CONTROL end
+            show_results()
+        end)
+    end
+    variant_buttons[1].BackgroundColor3 = PINK
+    search:GetPropertyChangedSignal("Text"):Connect(function()
+        if picker.Visible then show_results() end
+    end)
+
+    -- ===== calculator =====
+    for side, name in ipairs({ "Your offer", "Their offer" }) do
+        local panel = make("Frame", calculator, side == 1 and 0 or 217, 0, 211, 282)
+        panel.BackgroundColor3 = SECTION
+        make("Frame", panel, 0, 0, 211, 1).BackgroundColor3 = PINK
+        label(panel, 6, 3, 130, 20, name)
+        button(panel, 181, 4, 24, 20, "+", function()
+            picking = side
+            picker_title.Text = "Add to " .. string.lower(name)
+            picker.Visible = true
+            search.Text = ""
+            show_results()
+        end)
+        lists[side] = make("ScrollingFrame", panel, 6, 28, 199, 226)
+        totals[side] = label(panel, 6, 258, 199, 20, "Total: 0")
+    end
+    verdict = label(calculator, 6, 288, 340, 44, "")
+    button(calculator, 354, 298, 74, 24, "Clear", function()
+        sides[1], sides[2] = {}, {}
+        show_trade()
+    end)
+
+    -- ===== value list =====
+    local filter = make("TextBox", list_view, 0, 0, 428, 24)
+    filter.PlaceholderText = "Filter value list..."
+    local rows = make("ScrollingFrame", list_view, 0, 28, 428, 308)
+    show_list = function()
+        clear(rows)
+        local words = string.lower(filter.Text)
+        local shown, seen = {}, {}
+        for key in pairs(list) do
+            local base = key
+            for _, prefix in ipairs({ "dark matter ", "rainbow ", "golden " }) do
+                if string.sub(base, 1, #prefix) == prefix then base = string.sub(base, #prefix + 1) break end
+            end
+            if not seen[base] then
+                seen[base] = true
+                local entry = by_name[base] or { name = base, key = base, info = {}, missing = true }
+                if words == "" or string.find(base, words, 1, true) then table.insert(shown, entry) end
+            end
+        end
+        local function best(entry) return value_of(entry.key) or 0 end
+        table.sort(shown, function(a, b)
+            if best(a) ~= best(b) then return best(a) > best(b) end
+            return a.key < b.key
+        end)
+        for i, entry in ipairs(shown) do
+            local row = make("Frame", rows, 0, (i - 1) * 52, 420, 50)
+            icon(row, 2, 5, 40, entry, 1)
+            local trend = list[entry.key] and list[entry.key].trend
+            label(row, 48, 2, 290, 20, entry.name .. (entry.missing and "  (not in this game)" or ""))
+            if trend then label(row, 340, 2, 76, 20, trend, trend == "rising" and GREEN or RED) end
+            for v, head in ipairs({ "N", "G", "R" }) do
+                local key = key_of(entry, v)
+                local text, color = price(key)
+                local demand = list[key] and list[key].demand
+                if demand then text = text .. "  " .. demand .. "/10" end
+                label(row, 48 + (v - 1) * 122, 26, 120, 20, head .. ": " .. text, color).TextSize = 11
+            end
+        end
+        rows.CanvasSize = UDim2.fromOffset(0, #shown * 52)
+    end
+    filter:GetPropertyChangedSignal("Text"):Connect(function() show_list() end)
+
+    local sub = {}
+    local function show_view(which)
+        calculator.Visible, list_view.Visible = which == 1, which == 2
+        for i, item in ipairs(sub) do item.TextColor3 = i == which and PINK or TEXT end
+        picker.Visible = false
+        load_own()
+        if which == 1 then show_trade() else show_list() end
+    end
+    sub[1] = button(page, 0, 0, 100, 22, "Calculator", function() show_view(1) end)
+    sub[2] = button(page, 104, 0, 100, 22, "Value list", function() show_view(2) end)
+    show_view(1)
+
+    local source_label = label(page, 290, 0, 138, 22, source)
+    source_label.TextSize = 11
+    local fetching = false
+    local function refresh_online()
+        if fetching then return end
+        fetching = true
+        source_label.Text = "Loading..."
+        task.spawn(function()
+            local ok, text = pcall(function() return game:HttpGet(ONLINE_URL) end)
+            local fresh, info
+            if ok and type(text) == "string" then fresh, info = parse_online(text) else info = "no connection" end
+            fetching = false
+            if not gui.Parent then return end
+            if fresh then
+                list, source = fresh, "online " .. info
+            else
+                warn("[PSX trading] online values not loaded: " .. tostring(info))
+            end
+            source_label.Text = fresh and source or (source .. " (offline)")
+            show_trade()
+            if list_view.Visible then show_list() end
+        end)
+    end
+    button(page, 208, 0, 78, 22, "Refresh", refresh_online)
+    refresh_online()
+
+    for _, other in ipairs(others) do
+        other.MouseButton1Click:Connect(function()
+            page.Visible = false
+            tab.TextColor3 = TEXT
+        end)
+    end
+    tab.MouseButton1Click:Connect(function()
+        for _, child in ipairs(body:GetChildren()) do
+            if child ~= page and child:IsA("Frame") and child.Position.Y.Offset >= 28 then child.Visible = false end
+            if child:IsA("TextButton") and child ~= tab then child.TextColor3 = TEXT end
+        end
+        tab.TextColor3 = PINK
+        page.Visible = true
+        load_own()
+        show_trade()
+    end)
+    print("[PSX trading] tab added, " .. #pets .. " pets searchable")
+end)
+
 -- Sidebar layout: every tab visible in one grouped list, with a heading over each page.
 -- Keep at the VERY END of the script: it moves pages and tabs that the blocks above create.
 diag.section("Sidebar", function()
@@ -9151,6 +9654,7 @@ diag.section("Sidebar", function()
             { match = "Auto Hatch", name = "🥚 Hatch", about = "Pick an egg and press START" },
             { match = "Auto Farm", name = "🌾 Farm", about = "Choose a zone and farm it" },
             { match = "Craft", name = "⚙️ Craft", about = "Boosts and pet machines" },
+            { match = "Trading", name = "💱 Trading", about = "Value list and trade calculator" },
             { match = "Claim", name = "🎁 Claim", about = "Collect your rewards" },
             { match = "Exchange", name = "💎 Exchange", about = "Turn coins into diamonds" },
             { match = "Helper", name = "⭐ Helper", about = "Auto equip, enchant and hatch log" },
@@ -9226,7 +9730,7 @@ diag.section("Sidebar", function()
             for _, item in ipairs(found) do
                 item.y = y
                 table.insert(entries, item)
-                y = y + 25
+                y = y + 23
             end
             y = y + 4
         end
@@ -9244,7 +9748,7 @@ diag.section("Sidebar", function()
         local tab = item.tab
         tab.Text = item.entry.name
         tab.Position = UDim2.fromOffset(6, item.y)
-        tab.Size = UDim2.fromOffset(SIDE - 12, 23)
+        tab.Size = UDim2.fromOffset(SIDE - 12, 21)
         tab.TextSize = 12
         tab.TextXAlignment = Enum.TextXAlignment.Left
         tab.BackgroundColor3 = CONTROL
@@ -9976,12 +10480,13 @@ diag.section("Pro tools", function()
     local function variant(pet) return pet.dm and "dark matter " or pet.r and "rainbow " or pet.g and "golden " or "" end
     local function full_name(pet)
         local info = info_of(pet.id)
-        return variant(pet) .. tostring(info.name or info.displayName or pet.id)
+        return variant(pet) .. (info.glitched and "glitched " or "") .. tostring(info.name or info.displayName or pet.id)
     end
     -- no multiplier is guessed: a golden or rainbow pet needs its own entry
     local function value_of(name, id)
         local value = values[string.lower(name)]
         if value == nil and id then value = values[tostring(id)] end
+        if value == nil and hook.builtin_value then value = hook.builtin_value(name) end
         return type(value) == "number" and value >= 0 and value < math.huge and value or nil
     end
     local function pet_value(pet) return value_of(full_name(pet), variant(pet) == "" and pet.id or nil) end
