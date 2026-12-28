@@ -11900,7 +11900,7 @@ diag.section("Discord alerts", function()
     }
     local COLORS = { huge = 0xFF286E, exclusive = 0xBE6EFF, mythical = 0xFF8C00, merchant = 0x3C8CFF, shop = 0xE6C83C }
 
-    local cfg = { huge = true, exclusive = false, mythical = false, merchant = true, shop = false,
+    local cfg = { huge = true, exclusive = false, mythical = false, merchant = true, merchant_left = false, shop = false,
         merchant_words = "merchant" }
     if isfile and readfile then
         local ok, data = pcall(function()
@@ -12009,6 +12009,19 @@ diag.section("Discord alerts", function()
     checkbox(68, "Mythical pet hatched", "mythical")
     checkbox(90, "Merchant appeared", "merchant")
     checkbox(112, "Exclusive shop changed", "shop")
+    local left_button = make("TextButton", panel, 270, 90, 152, 20)
+    left_button.BackgroundTransparency = 1
+    left_button.TextXAlignment = Enum.TextXAlignment.Left
+    local function show_left()
+        left_button.Text = (cfg.merchant_left and "[x] " or "[  ] ") .. "Also when it leaves"
+    end
+    left_button.MouseButton1Click:Connect(function()
+        cfg.merchant_left = not cfg.merchant_left
+        show_left()
+        save()
+    end)
+    table.insert(shows, show_left)
+    show_left()
     make("TextLabel", panel, 6, 138, 130, 20, "Merchant words").BackgroundTransparency = 1
     local words_box = make("TextBox", panel, 140, 138, 282, 20, cfg.merchant_words)
     words_box.ClearTextOnFocus = false
@@ -12088,21 +12101,68 @@ diag.section("Discord alerts", function()
 
     -- ===== merchant =====
     -- UNVERIFIED: the dump names no merchant event, so this watches system chat, on-screen text and new models
-    local next_merchant = 0
+    -- MERCHANT LOGIC BEGIN
+    local SHARED = "psx_merchant_sent.json" -- accounts that share one executor workspace share this file
+    local next_merchant = { arrived = 0, left = 0 }
+
+    -- the game's messages carry rich text tags, which Discord shows as they are
+    local function plain(text)
+        text = string.gsub(text, "<[^<>]*>", "")
+        text = string.gsub(text, "&(%a+);", { lt = "<", gt = ">", quot = '"', apos = "'", amp = "&" })
+        text = string.gsub(text, "%s+", " ")
+        return (string.match(text, "^%s*(.-)%s*$"))
+    end
     local function has_word(text)
-        local lower = string.lower(text)
+        local lower = string.lower(plain(text))
         for word in string.gmatch(string.lower(cfg.merchant_words), "[^,]+") do
             word = string.match(word, "^%s*(.-)%s*$")
             if word ~= "" and string.find(lower, word, 1, true) then return true end
         end
         return false
     end
-    local function merchant_seen(source)
-        if not cfg.merchant or os.clock() < next_merchant then return end
-        next_merchant = os.clock() + CFG.COOLDOWN
-        send({ { title = "Merchant spotted", color = COLORS.merchant,
-            description = string.sub(source, 1, 200) .. "\nAccount: " .. Player.Name } }, "Merchant")
+    -- "Traveling Merchant has departed!" is the only real message seen so far
+    local function kind_from(text)
+        local lower = string.lower(text)
+        for _, word in ipairs({ "departed", "has left", "has gone" }) do
+            if string.find(lower, word, 1, true) then return "left" end
+        end
+        return "arrived"
     end
+    -- true if this account is the one that reports this server's event
+    local function claim_report(kind)
+        if not (isfile and readfile and writefile) then return true end
+        task.wait(math.random() * 4) -- spreads out accounts that saw it at the same moment
+        local ok, mine = pcall(function()
+            local sent = isfile(SHARED) and HttpService:JSONDecode(readfile(SHARED)) or {}
+            if type(sent) ~= "table" then sent = {} end
+            local now, key = os.time(), game.JobId .. "|" .. kind
+            for name, at in pairs(sent) do
+                if type(at) ~= "number" or now - at >= CFG.COOLDOWN then sent[name] = nil end
+            end
+            if sent[key] then return false end
+            sent[key] = now
+            -- the next arrival after a departure must be reported again
+            if kind == "left" then sent[game.JobId .. "|arrived"] = nil end
+            writefile(SHARED, HttpService:JSONEncode(sent))
+            return true
+        end)
+        return not ok or mine -- an unreadable file must not silence the alert
+    end
+    local function merchant_seen(source)
+        if not cfg.merchant then return end
+        source = plain(source)
+        local kind = kind_from(source)
+        if os.clock() < next_merchant[kind] then return end
+        next_merchant[kind] = os.clock() + CFG.COOLDOWN
+        if kind == "left" then next_merchant.arrived = 0 end
+        task.spawn(function()
+            -- claimed even when departures are off, so the next arrival is not treated as a repeat
+            if not claim_report(kind) or (kind == "left" and not cfg.merchant_left) then return end
+            send({ { title = kind == "left" and "Merchant left" or "Merchant arrived", color = COLORS.merchant,
+                description = string.sub(source, 1, 200) .. "\nAccount: " .. Player.Name } }, "Merchant")
+        end)
+    end
+    -- MERCHANT LOGIC END
     local function model_seen(item)
         if item:IsA("Model") and has_word(item.Name) then merchant_seen("In the world: " .. item.Name) end
     end
@@ -12131,7 +12191,7 @@ diag.section("Discord alerts", function()
         for _, item in ipairs(PlayerGui:GetDescendants()) do
             if item:IsA("TextLabel") and has_word(item.Text) and visible(item) then
                 -- digits are dropped so a countdown does not count as a new message every second
-                local key = item:GetFullName() .. "|" .. (string.gsub(item.Text, "%d", ""))
+                local key = item:GetFullName() .. "|" .. (string.gsub(plain(item.Text), "%d", ""))
                 now[key] = true
                 if before and not before[key] then merchant_seen("On screen: " .. item.Text) end
             end
