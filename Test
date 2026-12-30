@@ -560,7 +560,9 @@ for _, key in ipairs({ "farm_api", "stop_all", "stop_craft", "stop_exchange", "s
 end
 
 local player_gui = Player:WaitForChild("PlayerGui")
-local old_gui = player_gui:FindFirstChild("PSXHatch")
+local old_gui = player_gui:FindFirstChild("PSXHatch") or (hook.gui and hook.gui.Parent and hook.gui)
+-- a previous run may still be pinning the character to an egg
+if hook.release_hold then pcall(hook.release_hold) end
 if old_gui then old_gui:Destroy() end
 
 local gui = Instance.new("ScreenGui")
@@ -900,7 +902,7 @@ local auto_delete = { pending = {}, done = {}, busy = false, BATCH = 50, TRIES =
 
 local function deletable(save, pet)
     local owned, owner = library.PetCmds.Get(pet.uid)
-    local info = library.Directory.Pets[tostring(pet.id)]
+    local info = library.Directory.Pets and library.Directory.Pets[tostring(pet.id)]
     return owned and owner == library.LocalPlayer and info
         and not (type(owned) == "table" and owned.l) -- locked
         and save.AutoDelete[tostring(info.rarity)]
@@ -966,10 +968,11 @@ end
 local function quick_open(egg_id, pets)
     -- the replaced animation is what cleared this counter
     if library.Variables then library.Variables.OpeningEgg = 0 end
-    library.Signal.Fire("Opening Egg", egg_id)
+    local fire = library.Signal and library.Signal.Fire
+    if fire then fire("Opening Egg", egg_id) end
     task.spawn(function()
         delete_unwanted(pets)
-        library.Signal.Fire("Done Opening Egg", egg_id)
+        if fire then fire("Done Opening Egg", egg_id) end
     end)
 end
 
@@ -1036,6 +1039,9 @@ end
 gui.Destroying:Connect(function()
     if running and library.Variables then library.Variables.AutoHatchEnabled = false end
     running = false
+    if hook.release_hold then hook.release_hold() end
+    for owner, original in pairs(skipped) do pcall(rawset, owner, "OpenEgg", original) end
+    table.clear(skipped)
 end)
 
 capture_button.MouseButton1Click:Connect(function()
@@ -2185,10 +2191,27 @@ diag.section("Auto Farm tab", function()
         return
     end
     if gui:GetAttribute("Farm") then return end
-    gui:SetAttribute("Farm", true)
 
     local library = require(ReplicatedStorage:WaitForChild("Framework"):WaitForChild("Library"))
-    local coins = library.Things:WaitForChild("Coins")
+    local world_cmds, directory = library.WorldCmds, library.Directory
+    if not (world_cmds and world_cmds.Get and world_cmds.HasArea and world_cmds.GetMap and world_cmds.CanDoAction) then
+        warn("[PSX farm] library.WorldCmds incomplete, farm tab disabled")
+        return
+    end
+    if not (directory and directory.Areas and directory.Worlds and directory.Coins) then
+        warn("[PSX farm] library.Directory missing Areas/Worlds/Coins, farm tab disabled")
+        return
+    end
+    if not (library.PetCmds and library.PetCmds.GetEquipped) then
+        warn("[PSX farm] library.PetCmds.GetEquipped missing, farm tab disabled")
+        return
+    end
+    local coins = library.Things and library.Things:WaitForChild("Coins", 15)
+    if not coins then
+        warn("[PSX farm] __THINGS.Coins folder not found, farm tab disabled")
+        return
+    end
+    gui:SetAttribute("Farm", true)
     local hook = (getgenv and getgenv() or _G).psx_hook
     -- farm -> hatch cycle settings; the Extras tab edits this table
     hook.cycle = hook.cycle or { enabled = false, gems_at = 0, buys = 10 }
@@ -12928,4 +12951,41 @@ diag.section("Turbo switch", function()
     hook.set_turbo = set_turbo
     button.MouseButton1Click:Connect(function() set_turbo(not hook.turbo_on) end)
     print("[PSX turbo] switch added, Turbo " .. (hook.turbo_on and "ON" or "OFF"))
+end)
+-- ===== Stealth: clean unload, optional GUI disguise =====
+diag.section("Stealth", function()
+    local Player = game:GetService("Players").LocalPlayer
+    local gui = Player:WaitForChild("PlayerGui"):WaitForChild("PSXHatch", 10)
+    local hook = (getgenv and getgenv() or _G).psx_hook
+    if not (gui and hook) then return end
+
+    hook.gui = gui
+
+    -- leaves the game as it was: hooks restored, potato off, 3D on, auto hatch off, GUI gone
+    hook.unload = function()
+        if hook.stop_all then
+            pcall(hook.stop_all, "Unload")
+        else
+            if hook.stop_hatch then pcall(hook.stop_hatch, "Unload") end
+            if hook.farm_api then pcall(hook.farm_api.stop, "Unload") end
+        end
+        if hook.set_potato then pcall(hook.set_potato, false) end
+        if hook.set_render then pcall(hook.set_render, true) end
+        if hook.release_hold then pcall(hook.release_hold) end
+        if hook.idled then
+            for _, c in ipairs(hook.idled) do pcall(function() c:Enable() end) end
+            hook.idled = nil
+        end
+        local lib = _G.PSX and _G.PSX.library
+        if lib and lib.Variables then
+            lib.Variables.AutoHatchEnabled = false
+            lib.Variables.OpeningEgg = 0
+        end
+        if gui and gui.Parent then gui:Destroy() end
+    end
+
+    -- optional: a PlayerGui scan for "PSXHatch" finds nothing. Safe only because this is the last block.
+    if hook.disguise_gui then gui.Name = "ScreenGui" end
+
+    print("[PSX stealth] ready: getgenv().psx_hook.unload() removes the script")
 end)
